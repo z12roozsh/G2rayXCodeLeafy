@@ -171,6 +171,7 @@ EXPORT_INPUT_HASH_FILE="$DATA_DIR/export_input.hash"
 CODESPACE_ENV_JSON_FILE="${G2RAY_CODESPACE_ENV_JSON_FILE:-/workspaces/.codespaces/shared/environment-variables.json}"
 CODESPACE_SHARED_ENV_FILE="${G2RAY_CODESPACE_SHARED_ENV_FILE:-/workspaces/.codespaces/shared/.env}"
 XRAY_BIN="/usr/local/bin/xray"
+XRAY_BUILD_INFO="/usr/local/share/g2ray/xray-build.properties"
 XRAY_PORT="${XRAY_PORT:-443}"
 [[ "$XRAY_PORT" =~ ^[0-9]+$ && "$XRAY_PORT" -gt 0 && "$XRAY_PORT" -le 65535 ]] || XRAY_PORT=443
 WS_PORT="${G2RAY_WS_PORT:-8443}"
@@ -544,11 +545,13 @@ xhttp_mode_summary() {
 # before its response arrives. The pacing interval is not an in-flight limit.
 # With Xray's 1 MB default POSTs a single upload measured ~0.46 MB/s; 60 KB POSTs
 # measured 1.5-2.8 MB/s on the same path with unchanged latency and download
-# (2026-10 A/B through a Codespace). The xmux block pins the tested core's own
-# defaults (3 connections; client defaults differ across Xray releases and 6
-# connections measured ~450 ms slower to first byte) and adds an HTTP/2 PING
-# health check so a silently dead edge connection is retired within ~35 s
-# instead of stalling every new request routed onto it.
+# (2026-10 A/B through a Codespace). On a 0.78 MB/s uplink on 2026-12-22 the
+# medians were 0.22 and 0.47 MB/s, again at equal latency. The xmux block pins
+# the tested core's own defaults (3 connections; client defaults differ across
+# Xray releases and 6 connections measured ~450 ms slower to first byte) and
+# shortens the HTTP/2 PING health check from 45 s to 20 s, so a silently dead
+# edge connection is retired within ~35 s instead of stalling every new request
+# routed onto it.
 XHTTP_TUNED_EXTRA_JSON='{"scMaxEachPostBytes":60000,"scMinPostsIntervalMs":10,"xmux":{"maxConnections":3,"hMaxRequestTimes":"600-900","hMaxReusableSecs":"1800-3000","hKeepAlivePeriod":20}}'
 
 xhttp_link_tuning_enabled() {
@@ -556,11 +559,9 @@ xhttp_link_tuning_enabled() {
     if [[ -z "$value" && -f "$XHTTP_LINK_TUNING_FILE" ]]; then
         value=$(awk 'NF{gsub(/[[:space:]]/,"");print;exit}' "$XHTTP_LINK_TUNING_FILE" 2>/dev/null || true)
     fi
-    # Keep the measured upload tuning available as an explicit A/B option, but
-    # do not impose xmux/extra on new links by default.  xmux can improve large
-    # uploads on some paths while increasing head-of-line blocking and tail
-    # latency for browsing, feeds, and long-lived AI streams on others.
-    value=$(printf '%s' "${value:-off}" | tr '[:upper:]' '[:lower:]')
+    # On by default. Leaving `extra` out does not avoid xmux: the client core
+    # then uses the same 3 shared connections, only with slow 1 MB POSTs.
+    value=$(printf '%s' "${value:-on}" | tr '[:upper:]' '[:lower:]')
     case "$value" in
         0|false|no|off|disabled) return 1 ;;
         1|true|yes|on|enabled) return 0 ;;
@@ -589,7 +590,7 @@ xhttp_link_tuning_summary() {
     elif xhttp_link_tuning_enabled; then
         printf 'on (60 KB upload POSTs + HTTP/2 health check)'
     else
-        printf 'off (unmodified Xray client defaults; lower contention; enable for upload A/B)'
+        printf 'off (Xray client defaults: 1 MB POSTs, slower uploads)'
     fi
 }
 
@@ -619,7 +620,7 @@ show_xhttp_mode_manager() {
         echo -e "  ${RED}2)${NC} stream-up  ${YELLOW}Failed every request through the Codespaces edge in tests${NC}"
         echo -e "  ${RED}3)${NC} stream-one ${YELLOW}Failed every request through the Codespaces edge in tests${NC}"
         echo -e "  ${RED}4)${NC} auto       ${DIM}Xray resolves this to packet-up for these TLS links${NC}"
-        echo -e "  ${RED}5)${NC} Toggle upload tuning ${DIM}(optional upload A/B; off is the browsing default)${NC}"
+        echo -e "  ${RED}5)${NC} Toggle upload tuning ${DIM}(on is the measured default; off exports plain links)${NC}"
         echo -e "  ${RED}0)${NC} Return\n"
         echo -ne "  ${GREEN}Select:${NC} "
         read -r choice
@@ -3421,6 +3422,10 @@ upgrade_config_dns() {
       | (.inbounds[]? | select(.tag == "vless-in" and .streamSettings.xhttpSettings?) | .streamSettings.xhttpSettings.scMaxBufferedPosts) |=
           (if . == null or . < $max_buffered_posts then $max_buffered_posts else . end)
       | (.inbounds[]? | select(.tag == "vless-ws" and .streamSettings.wsSettings?) | .streamSettings.wsSettings.heartbeatPeriod) = $ws_heartbeat
+      # The edge adds X-Forwarded-For to every request. Without this the pinned
+      # core writes one warning per request, which buries real errors.
+      | (.inbounds[]? | select((.tag == "vless-in" or .tag == "vless-ws") and .streamSettings?)
+          | .streamSettings.sockopt.trustedXForwardedFor) |= (. // ["X-Forwarded-For"])
       | (.outbounds[]? | select(.protocol == "blackhole") | .settings.response.type) = "none"
       | (.outbounds[]? | select(.tag == "direct" and .protocol == "freedom") | .streamSettings.sockopt.tcpFastOpen) = $origin_tfo
       # Migrate the old generated default; leave custom DNS strategies alone.
@@ -3432,6 +3437,8 @@ upgrade_config_dns() {
           (.streamSettings.sockopt.domainStrategy = .settings.domainStrategy | del(.settings.domainStrategy))
       | (.policy.levels["0"].handshake) |=
           (if . == null or . < 4 then 4 else . end)
+      # Our old generated values delayed every website close by that many seconds.
+      | (.policy.levels["0"].uplinkOnly) |= (if . == null or . == 2 or . == 4 then 0 else . end)
     ' "$CONFIG_FILE" > "$tmp" 2>/dev/null; then
         if cmp -s "$CONFIG_FILE" "$tmp"; then
             rm -f "$tmp" 2>/dev/null || true
@@ -4397,24 +4404,27 @@ performance_profile_settings() {
     local profile="${1:-$PERFORMANCE_PROFILE}"
     # Xray's default handshake allowance is four seconds. Going below it does
     # not accelerate successful requests and rejects lossy mobile handshakes.
+    # uplinkOnly is how long a finished reply keeps its connection open: the app
+    # cannot see the website's close until it expires. Zero passes it on at once
+    # (3.0 s became 0.03 s end to end on 2026-12-22, with no lost bytes).
     case "$profile" in
         low_latency|latency)
-            printf 'name=low_latency\nhandshake=4\nconnIdle=900\nuplinkOnly=2\ndownlinkOnly=5\nbufferSize=512\nsniffQuic=false\nloglevel=warning\n'
+            printf 'name=low_latency\nhandshake=4\nconnIdle=900\nuplinkOnly=0\ndownlinkOnly=5\nbufferSize=512\nsniffQuic=false\nloglevel=warning\n'
             ;;
         streaming|video)
-            printf 'name=streaming\nhandshake=4\nconnIdle=900\nuplinkOnly=2\ndownlinkOnly=8\nbufferSize=768\nsniffQuic=false\nloglevel=warning\n'
+            printf 'name=streaming\nhandshake=4\nconnIdle=900\nuplinkOnly=0\ndownlinkOnly=8\nbufferSize=768\nsniffQuic=false\nloglevel=warning\n'
             ;;
         unstable_mobile|mobile)
-            printf 'name=unstable_mobile\nhandshake=6\nconnIdle=900\nuplinkOnly=4\ndownlinkOnly=10\nbufferSize=512\nsniffQuic=false\nloglevel=warning\n'
+            printf 'name=unstable_mobile\nhandshake=6\nconnIdle=900\nuplinkOnly=0\ndownlinkOnly=10\nbufferSize=512\nsniffQuic=false\nloglevel=warning\n'
             ;;
         low_overhead|minimal)
-            printf 'name=low_overhead\nhandshake=4\nconnIdle=600\nuplinkOnly=2\ndownlinkOnly=5\nbufferSize=256\nsniffQuic=false\nloglevel=error\n'
+            printf 'name=low_overhead\nhandshake=4\nconnIdle=600\nuplinkOnly=0\ndownlinkOnly=5\nbufferSize=256\nsniffQuic=false\nloglevel=error\n'
             ;;
         max_throughput|throughput|max|high_throughput)
-            printf 'name=max_throughput\nhandshake=4\nconnIdle=900\nuplinkOnly=2\ndownlinkOnly=8\nbufferSize=1024\nsniffQuic=false\nloglevel=warning\n'
+            printf 'name=max_throughput\nhandshake=4\nconnIdle=900\nuplinkOnly=0\ndownlinkOnly=8\nbufferSize=1024\nsniffQuic=false\nloglevel=warning\n'
             ;;
         *)
-            printf 'name=balanced\nhandshake=4\nconnIdle=900\nuplinkOnly=2\ndownlinkOnly=5\nbufferSize=512\nsniffQuic=false\nloglevel=warning\n'
+            printf 'name=balanced\nhandshake=4\nconnIdle=900\nuplinkOnly=0\ndownlinkOnly=5\nbufferSize=512\nsniffQuic=false\nloglevel=warning\n'
             ;;
     esac
 }
@@ -4484,7 +4494,7 @@ _generate_config_impl() {
     profile_name="${profile_name:-balanced}"
     handshake="${handshake:-4}"
     conn_idle="${conn_idle:-600}"
-    uplink_only="${uplink_only:-2}"
+    uplink_only="${uplink_only:-0}"
     downlink_only="${downlink_only:-5}"
     buffer_size="${buffer_size:-512}"
     sniff_quic="${sniff_quic:-false}"
@@ -4520,7 +4530,7 @@ _generate_config_impl() {
       "streamSettings": {
         "network": "ws", "security": "none",
         "wsSettings": { "path": "$(json_escape "$ws_path")", "heartbeatPeriod": ${WS_HEARTBEAT_PERIOD_SEC} },
-        "sockopt": { "tcpKeepAliveInterval": ${TCP_KEEPALIVE_INTERVAL_SEC}, "tcpKeepAliveIdle": ${TCP_KEEPALIVE_IDLE_SEC} }
+        "sockopt": { "tcpKeepAliveInterval": ${TCP_KEEPALIVE_INTERVAL_SEC}, "tcpKeepAliveIdle": ${TCP_KEEPALIVE_IDLE_SEC}, "trustedXForwardedFor": ["X-Forwarded-For"] }
       },
       "sniffing": { "enabled": true, "destOverride": ${sniff_dest}, "routeOnly": true }
     }
@@ -4562,7 +4572,7 @@ JSONEOF
       "streamSettings": {
         "network": "xhttp", "security": "none",
         "xhttpSettings": { "mode": "${xhttp_accept_mode}", "path": "/", "scMaxBufferedPosts": ${XHTTP_SERVER_MAX_BUFFERED_POSTS} },
-        "sockopt": { "tcpKeepAliveInterval": ${TCP_KEEPALIVE_INTERVAL_SEC}, "tcpKeepAliveIdle": ${TCP_KEEPALIVE_IDLE_SEC} }
+        "sockopt": { "tcpKeepAliveInterval": ${TCP_KEEPALIVE_INTERVAL_SEC}, "tcpKeepAliveIdle": ${TCP_KEEPALIVE_IDLE_SEC}, "trustedXForwardedFor": ["X-Forwarded-For"] }
       },
       "sniffing": { "enabled": true, "destOverride": ${sniff_dest}, "routeOnly": true }
     }${ws_inbound_json},
@@ -6317,7 +6327,7 @@ kernel_tcp_value() {
 }
 
 runtime_tuning_diagnostics() {
-    local installed expected state=unknown policy
+    local installed expected state=unknown policy patch hash
     if [[ -r "$BASE_DIR/scripts/mobile-update.sh" ]]; then
         G2RAY_DATA_DIR="$DATA_DIR" bash "$BASE_DIR/scripts/mobile-update.sh" status 2>/dev/null || true
     fi
@@ -6332,8 +6342,18 @@ runtime_tuning_diagnostics() {
     if [[ "$installed" != unknown && "$expected" != unknown ]]; then
         [[ "$installed" == "$expected" ]] && state=matches || state=different
     fi
+    # Our corrections can change while the upstream version stays the same.
+    if [[ "$state" == matches ]]; then
+        for patch in "$BASE_DIR"/.devcontainer/patches/*.patch; do
+            [[ -f "$patch" ]] || continue
+            hash=$(sha256sum "$patch" 2>/dev/null | cut -d' ' -f1 || true)
+            [[ -n "$hash" ]] && grep -Fq "sha256=$hash" "$XRAY_BUILD_INFO" 2>/dev/null && continue
+            state=outdated_build
+            break
+        done
+    fi
     printf 'Xray binary: installed=%s image_pin=%s state=%s\n' "$installed" "$expected" "$state"
-    if [[ "$state" == different ]]; then
+    if [[ "$state" == different || "$state" == outdated_build ]]; then
         printf 'Image drift: git pull does not rebuild the container; a planned container rebuild applies its default pin.\n'
     fi
     # Read the config on disk, not the profile preference (which may be pending).

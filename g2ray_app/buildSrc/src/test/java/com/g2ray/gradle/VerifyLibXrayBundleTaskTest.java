@@ -21,7 +21,7 @@ import static org.junit.Assert.*;
 
 public class VerifyLibXrayBundleTaskTest {
     @Rule public TemporaryFolder temporaryFolder = new TemporaryFolder();
-    private Path aar, metadata, controller, observer, measure, xhttp, close, webSocket, vlessCancel, xhttpLifecycle;
+    private Path aar, metadata, controller, observer, measure, xhttp, close, webSocket, vlessCancel, xhttpLifecycle, responsiveness;
     private Properties properties;
 
     @Before public void prepare() throws Exception {
@@ -36,6 +36,7 @@ public class VerifyLibXrayBundleTaskTest {
         webSocket = Files.writeString(root.resolve("websocket.patch"), "WebSocket fixture\n");
         vlessCancel = Files.writeString(root.resolve("vless-cancel.patch"), "VLESS cancellation fixture\n");
         xhttpLifecycle = Files.writeString(root.resolve("xhttp-lifecycle.patch"), "XHTTP lifecycle fixture\n");
+        responsiveness = Files.writeString(root.resolve("responsiveness.patch"), "responsiveness fixture\n");
         writeAar(true);
         properties = new Properties();
         properties.setProperty("libxray.ref", "80263da83e96b2972455b0a94b13ee1a10e51391");
@@ -54,6 +55,7 @@ public class VerifyLibXrayBundleTaskTest {
                 "libxray.xray.xhttp.lifecycle.patch.sha256", xhttpLifecycle).entrySet()) {
             properties.setProperty(entry.getKey(), hash(entry.getValue()));
         }
+        properties.setProperty("libxray.xray.responsiveness.patch.sha256", hash(responsiveness));
         saveMetadata();
     }
 
@@ -66,7 +68,7 @@ public class VerifyLibXrayBundleTaskTest {
     }
 
     private void verify(boolean required) throws Exception {
-        VerifyLibXrayBundleTask.verifyArtifacts(aar, metadata, controller, observer, measure, xhttp, close, webSocket, vlessCancel, xhttpLifecycle, required);
+        VerifyLibXrayBundleTask.verifyArtifacts(aar, metadata, controller, observer, measure, xhttp, close, webSocket, vlessCancel, xhttpLifecycle, responsiveness, required);
     }
 
     private void rejected(String expected) {
@@ -82,6 +84,13 @@ public class VerifyLibXrayBundleTaskTest {
     @Test public void rejectsChangedXhttpLifecyclePatch() throws Exception {
         Files.writeString(xhttpLifecycle, "changed lifecycle patch");
         rejected("libxray.xray.xhttp.lifecycle.patch.sha256");
+    }
+
+    @Test public void rejectsMissingOrChangedResponsivenessPatch() throws Exception {
+        Files.writeString(responsiveness, "changed responsiveness patch");
+        rejected("libxray.xray.responsiveness.patch.sha256");
+        properties.remove("libxray.xray.responsiveness.patch.sha256"); saveMetadata();
+        rejected("libxray.xray.responsiveness.patch.sha256");
     }
 
     // Structural metadata/API fixture only: these native entries are not a functional Android library.

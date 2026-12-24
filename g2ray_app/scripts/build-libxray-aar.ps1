@@ -16,6 +16,12 @@ $XrayXhttpPatch = Join-Path $PSScriptRoot "patches\xray-xhttp-upstream-races-5ca
 $XrayXhttpClosePatch = Join-Path $PSScriptRoot "patches\xray-xhttp-close-error-5ca.patch"
 $XrayXhttpTests = Join-Path $PSScriptRoot "fixtures\g2ray_xhttp_regression_test.go"
 $XrayXhttpLifecyclePatch = Join-Path $PSScriptRoot "patches\xray-xhttp-lifecycle-5ca.patch"
+$XrayResponsivenessPatch = Join-Path $PSScriptRoot "patches\xray-responsiveness-5ca.patch"
+$XrayXhttpFramesTests = Join-Path $PSScriptRoot "fixtures\g2ray_xhttp_frames_test.go"
+$XrayXhttpWarmTests = Join-Path $PSScriptRoot "fixtures\g2ray_xhttp_warm_test.go"
+$XrayXhttpResumeTests = Join-Path $PSScriptRoot "fixtures\g2ray_xhttp_resume_test.go"
+$XrayXhttpSilenceTests = Join-Path $PSScriptRoot "fixtures\g2ray_xhttp_silence_test.go"
+$XrayTunQuicTests = Join-Path $PSScriptRoot "fixtures\g2ray_tun_quic_test.go"
 $XrayXhttpDialTests = Join-Path $PSScriptRoot "fixtures\g2ray_xhttp_dial_regression_test.go"
 $XrayXhttpRequestTests = Join-Path $PSScriptRoot "fixtures\g2ray_xhttp_request_lifecycle_test.go"
 $XrayVlessXhttpTests = Join-Path $PSScriptRoot "fixtures\g2ray_vless_xhttp_cancel_test.go"
@@ -74,6 +80,11 @@ foreach ($inputFile in @($XrayXhttpPatch, $XrayXhttpClosePatch, $XrayXhttpTests,
     $XrayXhttpLifecyclePatch, $XrayXhttpDialTests, $XrayXhttpRequestTests, $XrayVlessXhttpTests)) {
     if (-not (Test-Path -LiteralPath $inputFile -PathType Leaf)) {
         throw "A required XHTTP patch or regression fixture is missing: '$inputFile'."
+    }
+}
+foreach ($inputFile in @($XrayResponsivenessPatch, $XrayXhttpFramesTests, $XrayXhttpWarmTests, $XrayXhttpResumeTests, $XrayXhttpSilenceTests, $XrayTunQuicTests)) {
+    if (-not (Test-Path -LiteralPath $inputFile -PathType Leaf)) {
+        throw "A required responsiveness patch or regression fixture is missing: '$inputFile'."
     }
 }
 foreach ($inputFile in @($XrayWebSocketPatch, $XrayWebSocketTests)) {
@@ -200,10 +211,20 @@ git -C $xrayCoreDir apply --check $XrayXhttpLifecyclePatch
 if ($LASTEXITCODE -ne 0) { throw "The pinned Xray source does not accept the XHTTP lifecycle patch." }
 git -C $xrayCoreDir apply $XrayXhttpLifecyclePatch
 if ($LASTEXITCODE -ne 0) { throw "Could not apply the XHTTP lifecycle patch." }
+git -C $xrayCoreDir apply --check $XrayResponsivenessPatch
+if ($LASTEXITCODE -ne 0) { throw "The pinned Xray source does not accept the responsiveness patch." }
+git -C $xrayCoreDir apply $XrayResponsivenessPatch
+if ($LASTEXITCODE -ne 0) { throw "Could not apply the responsiveness patch." }
+$xrayResponsivenessPatchHash = (Get-FileHash $XrayResponsivenessPatch -Algorithm SHA256).Hash
 $xrayXhttpLifecyclePatchHash = (Get-FileHash $XrayXhttpLifecyclePatch -Algorithm SHA256).Hash
 Copy-Item -LiteralPath $XrayXhttpTests -Destination (Join-Path $xrayCoreDir "transport\internet\splithttp\g2ray_xhttp_regression_test.go")
 Copy-Item -LiteralPath $XrayXhttpDialTests -Destination (Join-Path $xrayCoreDir "transport\internet\splithttp\g2ray_xhttp_dial_regression_test.go")
 Copy-Item -LiteralPath $XrayXhttpRequestTests -Destination (Join-Path $xrayCoreDir "transport\internet\splithttp\g2ray_xhttp_request_lifecycle_test.go")
+Copy-Item -LiteralPath $XrayXhttpFramesTests -Destination (Join-Path $xrayCoreDir "transport\internet\splithttp\g2ray_xhttp_frames_test.go")
+Copy-Item -LiteralPath $XrayXhttpWarmTests -Destination (Join-Path $xrayCoreDir "transport\internet\splithttp\g2ray_xhttp_warm_test.go")
+Copy-Item -LiteralPath $XrayXhttpResumeTests -Destination (Join-Path $xrayCoreDir "transport\internet\splithttp\g2ray_xhttp_resume_test.go")
+Copy-Item -LiteralPath $XrayXhttpSilenceTests -Destination (Join-Path $xrayCoreDir "transport\internet\splithttp\g2ray_xhttp_silence_test.go")
+Copy-Item -LiteralPath $XrayTunQuicTests -Destination (Join-Path $xrayCoreDir "proxy\tun\g2ray_tun_quic_test.go")
 Copy-Item -LiteralPath $XrayVlessXhttpTests -Destination (Join-Path $xrayCoreDir "proxy\vless\outbound\g2ray_vless_xhttp_cancel_test.go")
 Copy-Item -LiteralPath $XrayWebSocketTests -Destination (Join-Path $xrayCoreDir "transport\internet\websocket\g2ray_ws_regression_test.go")
 Copy-Item -LiteralPath $XrayRetryTests -Destination (Join-Path $xrayCoreDir "common\retry\g2ray_retry_regression_test.go")
@@ -212,6 +233,8 @@ Push-Location $xrayCoreDir
 try {
     go test ./transport/internet/splithttp -run '^TestG2RayX' -count=1 -timeout=180s
     if ($LASTEXITCODE -ne 0) { throw "The patched XHTTP byte-integrity, concurrency or close-error fixtures failed." }
+    go test ./proxy/tun -count=1 -timeout=60s
+    if ($LASTEXITCODE -ne 0) { throw "The patched TUN QUIC rejection fixtures failed." }
     go test ./transport/internet/websocket -run '^TestG2RayWS' -count=1 -timeout=90s
     if ($LASTEXITCODE -ne 0) { throw "The patched WebSocket integrity or deadline fixtures failed." }
     go test ./common/retry ./proxy/vless/outbound -count=1 -timeout=90s
@@ -379,6 +402,7 @@ libxray.xray.xhttp.close.patch.sha256=$xrayXhttpClosePatchHash
 libxray.xray.websocket.patch.sha256=$xrayWebSocketPatchHash
 libxray.xray.vless.cancel.patch.sha256=$xrayVlessCancelPatchHash
 libxray.xray.xhttp.lifecycle.patch.sha256=$xrayXhttpLifecyclePatchHash
+libxray.xray.responsiveness.patch.sha256=$xrayResponsivenessPatchHash
 libxray.measure.patch.sha256=$libXrayMeasurePatchHash
 "@ | Set-Content (Join-Path $OutputDir "libXray.properties") -Encoding ascii
 Write-Host "Copied libXray.aar to $OutputDir"

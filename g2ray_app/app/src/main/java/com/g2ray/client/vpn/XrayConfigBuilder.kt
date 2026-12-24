@@ -3,6 +3,7 @@ package com.g2ray.client.vpn
 import com.g2ray.client.model.G2RayProfile
 import com.g2ray.client.model.ActiveVpnEngine
 import com.g2ray.client.model.Transport
+import com.g2ray.client.parser.CodespaceProfileIdentity
 import com.g2ray.client.parser.VlessUriParser
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import org.json.JSONArray
@@ -24,7 +25,16 @@ object XrayConfigBuilder {
     private const val FAKE_DNS_IPV4_POOL = "240.0.0.0/12"
     private const val LOCAL_DNS = "198.18.0.2"
     private const val FAKE_DNS_POOL_SIZE = 65_535
+    // Same object the server exports. Xray's defaults (1 MB POSTs, 30 ms apart)
+    // uploaded at half the speed or less through the Codespaces edge, at equal
+    // latency (0.22 vs 0.47 MB/s on 2026-12-22 over a 0.78 MB/s uplink).
+    private const val CODESPACE_XHTTP_EXTRA = """{"scMaxEachPostBytes":60000,"scMinPostsIntervalMs":10,"xmux":{"maxConnections":3,"hMaxRequestTimes":"600-900","hMaxReusableSecs":"1800-3000","hKeepAlivePeriod":20}}"""
     private const val DPI_COMPATIBILITY_FINAL_MASK = """{"tcp":[{"type":"fragment","settings":{"packets":"tlshello","lengths":["5","94","1"],"delays":["0"],"maxSplit":"0"}},{"type":"fragment","settings":{"packets":"1-1","lengths":["109","1"],"delays":["1"],"maxSplit":"355"}}]}"""
+
+    /** True when a Codespace link has no `extra` of its own and gets the measured one. */
+    internal fun usesCodespaceTuning(profile: G2RayProfile): Boolean =
+        profile.transport == Transport.XHTTP && profile.xhttpExtraJson == null &&
+            CodespaceProfileIdentity.hasKnownOrigin(profile)
 
     fun buildConfig(profile: G2RayProfile, socksPort: Int = 10808): String {
         val root = JSONObject()
@@ -105,7 +115,13 @@ object XrayConfigBuilder {
         // descriptor textual here; a JSON number makes native-TUN startup fail
         // before the Android fd can be opened.
         val environment = JSONObject().apply {
-            tunFd?.takeIf { it >= 0 }?.let { put("xray.tun.fd", it.toString()) }
+            tunFd?.takeIf { it >= 0 }?.let {
+                put("xray.tun.fd", it.toString())
+                // Answer blocked QUIC at once so apps switch to TCP without waiting
+                // for a timeout. Rules that may route UDP 443 elsewhere come first.
+                // Always written: this process environment outlives one session.
+                put("xray.tun.reject.quic", if (sniffForRouting) "0" else "1")
+            }
             // The pinned core applies its config environment before loading rules.
             assetDirectory?.let { put("xray.location.asset", it) }
         }
@@ -361,6 +377,9 @@ object XrayConfigBuilder {
                     // After a local write FIN, allow the origin to finish processing
                     // the request. Xray's one-second default can truncate the reply.
                     put("downlinkOnly", 10)
+                    // Once a reply has ended, tell the app at once. Xray's default
+                    // hides the website's close for another second.
+                    put("uplinkOnly", 0)
                 })
             })
         }
@@ -520,7 +539,8 @@ object XrayConfigBuilder {
                         put("host", profile.hostHeader)
                         put("path", profile.path)
                         put("mode", profile.mode?.takeIf { it.isNotBlank() } ?: "packet-up")
-                        profile.xhttpExtraJson?.let { put("extra", JSONObject(it)) }
+                        (profile.xhttpExtraJson ?: CODESPACE_XHTTP_EXTRA.takeIf { usesCodespaceTuning(profile) })
+                            ?.let { put("extra", JSONObject(it)) }
                     })
                 } else if (profile.transport == Transport.WS) {
                     put("wsSettings", JSONObject().apply {

@@ -726,7 +726,7 @@ test_xhttp_upload_tuning_is_reversible_and_bundle_compatible() {
 
     unset G2RAY_XHTTP_LINK_TUNING
     link=$(generate_link_for_address 20.0.0.1)
-    [[ "$link" != *'&extra='* ]] || fail 'XHTTP tuning unexpectedly enabled by default'
+    [[ "$link" == *"extra=$(url_encode_query_value "$XHTTP_TUNED_EXTRA_JSON")"* ]] || fail 'measured XHTTP tuning is missing from default links'
 
     G2RAY_XHTTP_LINK_TUNING=unexpected-value
     link=$(generate_link_for_address 20.0.0.1)
@@ -760,6 +760,8 @@ test_xhttp_upload_tuning_is_reversible_and_bundle_compatible() {
     link=$(generate_link_for_address 20.0.0.1)
     [[ "$link" != *'&extra='* ]] || fail 'upload tuning off switch does not work'
     unset G2RAY_XHTTP_LINK_TUNING
+    rm -f "$XHTTP_LINK_TUNING_FILE"
+    xhttp_link_tuning_enabled || fail 'measured upload tuning is not the default'
     set_xhttp_link_tuning off
     xhttp_link_tuning_enabled && fail 'saved upload tuning off switch was ignored'
     pass 'upload tuning has a real off switch and preserves legacy Android bundle compatibility'
@@ -2572,7 +2574,7 @@ test_existing_config_upgrade_preserves_uuid_and_safe_handshake_floor() {
     cat > "$CONFIG_FILE" <<'JSON'
 {
   "dns": {"servers": ["localhost"]},
-  "policy": {"levels": {"0": {"handshake": 3, "connIdle": 900}}},
+  "policy": {"levels": {"0": {"handshake": 3, "connIdle": 900, "uplinkOnly": 2}}},
   "inbounds": [{
     "tag": "vless-ws",
     "protocol": "vless",
@@ -2592,10 +2594,14 @@ JSON
 
     [[ "$(jq -r '.policy.levels["0"].handshake' "$CONFIG_FILE")" == "4" ]] \
         || fail "existing config migration did not restore the safe handshake floor"
+    [[ "$(jq -r '.policy.levels["0"].uplinkOnly' "$CONFIG_FILE")" == "0" ]] \
+        || fail "existing config migration still holds every website close back"
     [[ "$(jq -r '.inbounds[0].settings.clients[0].id' "$CONFIG_FILE")" == "11111111-2222-4333-8444-555555555555" ]] \
         || fail "existing config migration changed the active UUID"
     [[ "$(jq -r '.inbounds[0].streamSettings.wsSettings.heartbeatPeriod' "$CONFIG_FILE")" == "30" ]] \
         || fail "existing config migration did not add the WebSocket idle heartbeat"
+    [[ "$(jq -c '.inbounds[0].streamSettings.sockopt.trustedXForwardedFor' "$CONFIG_FILE")" == '["X-Forwarded-For"]' ]] \
+        || fail "existing config migration still logs one forwarded-address warning per request"
     [[ "$(jq -r '.inbounds[0].sniffing.routeOnly' "$CONFIG_FILE")" == "true" ]] \
         || fail "existing WS migration still allows sniffing to rewrite explicit destinations"
     [[ "$(jq -r '.outbounds[] | select(.tag == "block") | .settings.response.type' "$CONFIG_FILE")" == "none" ]] \
@@ -5789,6 +5795,13 @@ test_runtime_diagnostics_report_deployed_versions_and_policy() {
         [[ "$output" == *'default=test-tcp_congestion_control'* && "$output" == *'available=test-tcp_available_congestion_control'* ]] || fail "diagnostics did not report observed kernel settings"
         timeout() { printf 'Xray 26.7.28 (Xray, Penetrates Everything.)\n'; }
         [[ "$(runtime_tuning_diagnostics)" == *'state=matches'* ]] || fail "matching core version was flagged different"
+        local XRAY_BUILD_INFO="$BASE_DIR/xray-build.properties"
+        mkdir -p "$BASE_DIR/.devcontainer/patches"
+        printf 'correction' > "$BASE_DIR/.devcontainer/patches/new.patch"
+        output=$(runtime_tuning_diagnostics)
+        [[ "$output" == *'state=outdated_build'* && "$output" == *'Image drift:'* ]] || fail "a missing correction in the same core version was hidden"
+        printf 'xray.test.patch.sha256=%s\n' "$(printf 'correction' | sha256sum | cut -d' ' -f1)" > "$XRAY_BUILD_INFO"
+        [[ "$(runtime_tuning_diagnostics)" == *'state=matches'* ]] || fail "a fully patched core was flagged outdated"
         timeout() { return 1; }
         [[ "$(runtime_tuning_diagnostics)" == *'installed=unknown'* ]] || fail "missing core output was treated as a known version"
         printf 'not-json' > "$CONFIG_FILE"

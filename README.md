@@ -332,11 +332,20 @@ to enable production use on Codespaces. Transport defaults are unchanged.
 ## Maintained Core
 
 The maintained image builds pinned Xray 26.10.31 with the final-byte,
-reader-close and per-session handshake corrections. The upstream release
-disables MPTCP by default on listeners. The image keeps the checksum-verified
-official binary of the same version for controlled rollback. Updating a
-checkout does not update a running core; validate a rebuilt image separately.
-Android native pins, transport defaults, and existing configs are unchanged.
+reader-close, per-session handshake and resumable-download corrections. The last
+one stops long connections from dropping. GitHub's edge ends every response
+300 seconds after it began, however busy it is, and a silent one after 100
+seconds. That used to break each long download, live stream, chat and
+notification connection inside. The server now keeps what the app has not
+confirmed (at most 8 MB per connection), so the app moves to a new response
+before the limit, or continues at the exact byte after a cut. It waits up to five
+minutes for a phone without coverage. This needs both the rebuilt image and an
+app built from the same source; any older side keeps working as before, with the
+drops. The upstream release disables MPTCP by default on listeners. The image
+keeps the checksum-verified official binary of the same version for controlled
+rollback. Updating a checkout does not update a running core: rebuild the
+container, then confirm that server diagnostics print `state=matches` instead of `outdated_build`.
+Existing links and their UUID keep working.
 Route readiness requires HTTP 200 from an XHTTP preflight. If you use the
 optional Worker, update its probe before rebuilding against Xray 26.10.31;
 the newer core does not treat bare OPTIONS as a preflight.

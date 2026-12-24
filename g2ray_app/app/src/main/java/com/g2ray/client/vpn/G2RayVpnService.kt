@@ -363,6 +363,7 @@ class G2RayVpnService : VpnService() {
         private const val IDLE_PRIORITY_ROUTE_CHECK_MS = 5_000L
         private const val DIRECT_ROUTE_SETTLE_TIMEOUT_MS = 2 * 60 * 1000L
         private const val DIRECT_ROUTE_PROBE_INTERVAL_MS = 3_000L
+        private const val DIRECT_ROUTE_MIN_RETRY_MS = 750L
         private const val SESSION_PROFILE_HEALTH_MAX_AGE_MS = 15 * 60 * 1000L
         private const val LIVE_ROUTE_MEASUREMENT_MAX_AGE_MS = 6 * 60 * 60 * 1000L
 
@@ -3470,7 +3471,13 @@ class G2RayVpnService : VpnService() {
             }
             if (route.success || !route.retryAllowed) return route
             lastError = route.error ?: lastError
-            delay(DIRECT_ROUTE_PROBE_INTERVAL_MS)
+            // Resume as soon as the forwarded port answers instead of sleeping
+            // through it. The minimum pause bounds retries when it already does.
+            delay(DIRECT_ROUTE_MIN_RETRY_MS)
+            waitUntilCodespaceEndpointReady(
+                profile, maxWaitMs = DIRECT_ROUTE_PROBE_INTERVAL_MS - DIRECT_ROUTE_MIN_RETRY_MS,
+                pollIntervalMs = 500L
+            )
         }
         return RunningRouteResult(
             false,

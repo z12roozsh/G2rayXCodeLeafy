@@ -78,6 +78,10 @@ public abstract class VerifyLibXrayBundleTask extends DefaultTask {
     @PathSensitive(PathSensitivity.RELATIVE)
     public abstract RegularFileProperty getXhttpLifecyclePatch();
 
+    @InputFile
+    @PathSensitive(PathSensitivity.RELATIVE)
+    public abstract RegularFileProperty getResponsivenessPatch();
+
     @Input
     public abstract Property<Boolean> getRequired();
 
@@ -101,12 +105,13 @@ public abstract class VerifyLibXrayBundleTask extends DefaultTask {
             getXhttpClosePatch().getAsFile().get().toPath(),
             getWebSocketPatch().getAsFile().get().toPath(),
             getVlessCancelPatch().getAsFile().get().toPath(),
-            getXhttpLifecyclePatch().getAsFile().get().toPath(), getRequired().get());
+            getXhttpLifecyclePatch().getAsFile().get().toPath(),
+            getResponsivenessPatch().getAsFile().get().toPath(), getRequired().get());
     }
 
     static void verifyArtifacts(Path aar, Path metadata, Path controllerPatch, Path observerPatch,
                                 Path measurePatch, Path xhttpPatch, Path xhttpClosePatch, Path webSocketPatch,
-                                Path vlessCancelPatch, Path xhttpLifecyclePatch,
+                                Path vlessCancelPatch, Path xhttpLifecyclePatch, Path responsivenessPatch,
                                 boolean required) throws Exception {
         boolean aarExists = Files.isRegularFile(aar);
         boolean metadataExists = Files.isRegularFile(metadata);
@@ -177,6 +182,7 @@ public abstract class VerifyLibXrayBundleTask extends DefaultTask {
         requirePatchHash(properties, "libxray.xray.websocket.patch.sha256", webSocketPatch);
         requirePatchHash(properties, "libxray.xray.vless.cancel.patch.sha256", vlessCancelPatch);
         requirePatchHash(properties, "libxray.xray.xhttp.lifecycle.patch.sha256", xhttpLifecyclePatch);
+        requirePatchHash(properties, "libxray.xray.responsiveness.patch.sha256", responsivenessPatch);
 
         verifyNativeLibraries(aar);
         verifyJavaApi(aar);

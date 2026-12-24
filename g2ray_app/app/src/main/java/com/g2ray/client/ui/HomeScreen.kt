@@ -43,6 +43,7 @@ import com.g2ray.client.model.VpnEngineMode
 import com.g2ray.client.model.Transport
 import com.g2ray.client.parser.VlessUriParser
 import com.g2ray.client.vpn.SpeedFormatter
+import com.g2ray.client.vpn.XrayConfigBuilder
 import com.g2ray.client.vpn.XrayCoreManager
 
 internal fun shouldRequestNotificationPermission(sdkInt: Int, permissionGranted: Boolean): Boolean {
@@ -63,7 +64,11 @@ internal fun copyConfigLinkToClipboard(context: Context, rawUri: String): Boolea
 internal fun xhttpSettingsLabel(rawUri: String): String? {
     val profile = VlessUriParser.parse(rawUri).getOrNull() ?: return null
     if (profile.transport != Transport.XHTTP) return null
-    val settings = if (profile.xhttpExtraJson == null) "core defaults" else "custom extra"
+    val settings = when {
+        profile.xhttpExtraJson != null -> "custom extra"
+        XrayConfigBuilder.usesCodespaceTuning(profile) -> "Codespace tuning"
+        else -> "core defaults"
+    }
     return "XHTTP: ${profile.mode ?: "auto"} / $settings"
 }
 

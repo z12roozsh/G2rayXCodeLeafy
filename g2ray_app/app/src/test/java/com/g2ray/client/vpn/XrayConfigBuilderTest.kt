@@ -263,7 +263,7 @@ class XrayConfigBuilderTest {
         assertEquals(512, policy.getInt("bufferSize"))
         assertEquals(900, policy.getInt("connIdle"))
         assertEquals(10, policy.getInt("downlinkOnly"))
-        assertFalse(policy.has("uplinkOnly"))
+        assertEquals(0, policy.getInt("uplinkOnly"))
         assertFalse(policy.has("handshake"))
 
         val outbounds = root.getJSONArray("outbounds")
@@ -418,7 +418,7 @@ class XrayConfigBuilderTest {
         assertEquals(512, policy.getInt("bufferSize"))
         assertEquals(900, policy.getInt("connIdle"))
         assertEquals(10, policy.getInt("downlinkOnly"))
-        assertFalse(policy.has("uplinkOnly"))
+        assertEquals(0, policy.getInt("uplinkOnly"))
         assertFalse(policy.has("handshake"))
 
         val inbounds = root.getJSONArray("inbounds")
@@ -716,13 +716,32 @@ class XrayConfigBuilderTest {
     }
 
     @Test
-    fun buildVpnConfig_untunedProfileDoesNotGainImplicitXhttpTuning() {
-        val settings = JSONObject(XrayConfigBuilder.buildVpnConfig(testXhttpProfile()))
+    fun buildVpnConfig_onlyUntunedCodespaceLinksGainMeasuredUploadSettings() {
+        fun settings(profile: G2RayProfile) = JSONObject(XrayConfigBuilder.buildVpnConfig(profile))
             .getJSONArray("outbounds").getJSONObject(0)
             .getJSONObject("streamSettings").getJSONObject("xhttpSettings")
+        val codespace = testXhttpProfile().copy(
+            sni = "example-space-443.app.github.dev", hostHeader = "example-space-443.app.github.dev"
+        )
 
-        assertFalse(settings.has("extra"))
-        assertFalse(settings.has("xmux"))
+        val extra = settings(codespace).getJSONObject("extra")
+        assertEquals(60_000, extra.getInt("scMaxEachPostBytes"))
+        assertEquals(10, extra.getInt("scMinPostsIntervalMs"))
+        assertEquals(3, extra.getJSONObject("xmux").getInt("maxConnections"))
+        val chosen = """{"scMaxEachPostBytes":500000}"""
+        assertEquals(chosen, settings(codespace.copy(xhttpExtraJson = chosen)).getJSONObject("extra").toString())
+        assertFalse(settings(codespace.copy(sni = "vpn.example.com", hostHeader = "vpn.example.com")).has("extra"))
+    }
+
+    @Test
+    fun buildVpnConfig_rejectsQuicAtTheTunOnlyWhenNoRuleCanRouteIt() {
+        fun flag(policy: RoutingPolicy) = JSONObject(XrayConfigBuilder.buildVpnConfig(
+            testXhttpProfile(), tunFd = 42, routingPolicy = policy
+        )).getJSONObject("env").getString("xray.tun.reject.quic")
+
+        assertEquals("1", flag(RoutingPolicy()))
+        assertEquals("0", flag(RoutingPolicy(bypassIranianDomains = true)))
+        assertEquals("0", flag(RoutingPolicy(bypassDomains = listOf("example.com"))))
     }
 
     @Test

@@ -49,6 +49,10 @@ public abstract class VerifyLibXrayBuildContractTask extends DefaultTask {
     @PathSensitive(PathSensitivity.RELATIVE)
     public abstract RegularFileProperty getXhttpLifecyclePatch();
 
+    @InputFile
+    @PathSensitive(PathSensitivity.RELATIVE)
+    public abstract RegularFileProperty getResponsivenessPatch();
+
     @TaskAction
     public void verifyContract() throws Exception {
         String script = Files.readString(
@@ -120,6 +124,23 @@ public abstract class VerifyLibXrayBuildContractTask extends DefaultTask {
             Files.readString(getVlessCancelPatch().getAsFile().get().toPath(), StandardCharsets.UTF_8));
         verifyXhttpLifecycleContract(script,
             Files.readString(getXhttpLifecyclePatch().getAsFile().get().toPath(), StandardCharsets.UTF_8));
+        verifyResponsivenessContract(script,
+            Files.readString(getResponsivenessPatch().getAsFile().get().toPath(), StandardCharsets.UTF_8));
+    }
+
+    static void verifyResponsivenessContract(String script, String patch) {
+        require(script.contains("git -C $xrayCoreDir apply --check $XrayResponsivenessPatch") &&
+                script.contains("git -C $xrayCoreDir apply $XrayResponsivenessPatch") &&
+                script.contains("libxray.xray.responsiveness.patch.sha256="),
+            "The native build must apply and attest the responsiveness patch.");
+        require(script.contains("g2ray_xhttp_frames_test.go") && script.contains("g2ray_xhttp_warm_test.go") &&
+                script.contains("g2ray_xhttp_resume_test.go") && script.contains("g2ray_xhttp_silence_test.go") &&
+                script.contains("g2ray_tun_quic_test.go") && script.contains("go test ./proxy/tun"),
+            "The native build must test resumable downloads, silent connections, the warm pool and QUIC rejection.");
+        require(patch.contains("X-G2ray-Frames") && patch.contains("resumableDownlinkReader") &&
+                patch.contains("pathWatch") && patch.contains("getWarmClient") &&
+                patch.contains("xray.tun.reject.quic"),
+            "The responsiveness patch is missing resumable downloads, silent path checks, the warm pool or QUIC rejection.");
     }
 
     static void verifyXhttpLifecycleContract(String script, String patch) {

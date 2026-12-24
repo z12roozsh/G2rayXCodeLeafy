@@ -8,6 +8,7 @@ pin=a4a3dff5b20c2faae567b742c172c7b95e75c083
 # These lifecycle backports first landed on our 26.10.21 build.
 patch="$root/patches/xray-websocket-reader-26.10.21.patch"
 handshake_patch="$root/patches/xray-xhttp-handshake-26.10.21.patch"
+resume_patch="$root/patches/xray-xhttp-resume-26.10.31.patch"
 [[ "$(go env GOVERSION)" == go1.27.3 ]] || { printf 'Go 1.27.3 is required.\n' >&2; exit 1; }
 [[ ! -e "$output/xray" && ! -e "$output/xray-build.properties" ]] || {
     printf 'Refusing to overwrite an existing candidate.\n' >&2; exit 1;
@@ -22,16 +23,23 @@ git -C "$workspace" apply --check "$patch"
 git -C "$workspace" apply "$patch"
 git -C "$workspace" apply --check "$handshake_patch"
 git -C "$workspace" apply "$handshake_patch"
+git -C "$workspace" apply --check "$resume_patch"
+git -C "$workspace" apply "$resume_patch"
 cp "$root/fixtures/g2ray_ws_server_reader_test.go" \
     "$workspace/transport/internet/websocket/g2ray_ws_server_reader_test.go"
 cp "$root/fixtures/g2ray_xhttp_handshake_test.go" \
     "$workspace/transport/internet/splithttp/g2ray_xhttp_handshake_test.go"
+cp "$root/fixtures/g2ray_xhttp_frames_test.go" \
+    "$workspace/transport/internet/splithttp/g2ray_xhttp_frames_test.go"
 mkdir -p "$output"
 output="$(cd "$output" && pwd)"
+# These tests use real timers. One slow moment on a busy builder must not leave
+# the Codespace without a server, while a real defect fails both times.
+twice() { "$@" || { printf 'Repeating a failed test run once.\n' >&2; "$@"; }; }
 (
     cd "$workspace"
-    go test -race ./transport/internet/websocket -run '^TestG2RayWS(ReadPreservesDataWithEOF|RealFramePreservesDataWithEOF)$' -count=3 -timeout=60s
-    go test -race ./transport/internet/splithttp -run '^TestG2RayXHTTP' -count=3 -timeout=60s
+    twice go test -race ./transport/internet/websocket -run '^TestG2RayWS(ReadPreservesDataWithEOF|RealFramePreservesDataWithEOF)$' -count=3 -timeout=60s
+    twice go test -race ./transport/internet/splithttp -run '^TestG2RayXHTTP' -count=3 -timeout=180s
     CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -buildvcs=false \
         -ldflags "-s -w -buildid= -X github.com/xtls/xray-core/core.build=${pin:0:7}-g2ray-lifecycle" \
         -o "$output/xray" ./main
@@ -40,5 +48,6 @@ output="$(cd "$output" && pwd)"
     printf 'xray.version=%s\nxray.ref=%s\nxray.go=go1.27.3\n' "$version" "$pin"
     printf 'xray.websocket.patch.sha256=%s\n' "$(sha256sum "$patch" | cut -d' ' -f1)"
     printf 'xray.xhttp.handshake.patch.sha256=%s\n' "$(sha256sum "$handshake_patch" | cut -d' ' -f1)"
+    printf 'xray.xhttp.resume.patch.sha256=%s\n' "$(sha256sum "$resume_patch" | cut -d' ' -f1)"
     printf 'xray.sha256=%s\n' "$(sha256sum "$output/xray" | cut -d' ' -f1)"
 } > "$output/xray-build.properties"

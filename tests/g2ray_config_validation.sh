@@ -62,6 +62,7 @@ for profile in balanced low_latency streaming unstable_mobile low_overhead max_t
         assert_profile_policy "$profile" "$ws"
         jq -e '[.inbounds[] | select(.protocol == "vless") | .sniffing.routeOnly] | all(. == true)' "$CONFIG_FILE" >/dev/null
         jq -e '.outbounds[] | select(.tag == "direct") | .streamSettings.sockopt.tcpFastOpen == false' "$CONFIG_FILE" >/dev/null
+        jq -e '[.inbounds[] | select(.protocol == "vless") | .streamSettings.sockopt.trustedXForwardedFor] | all(. == ["X-Forwarded-For"])' "$CONFIG_FILE" >/dev/null
         if [[ -n "$FIXTURE_DIR" ]]; then
             [[ ! -e "$FIXTURE_DIR/$profile-$ws.json" ]] \
                 || { echo 'Refusing to overwrite an existing fixture' >&2; exit 1; }
@@ -80,9 +81,11 @@ for profile in balanced low_latency streaming unstable_mobile low_overhead max_t
         fi
         # Exercise the same migration used for existing user configs.
         jq '(.inbounds[] | select(.protocol == "vless") | .sniffing.routeOnly) = false
+            | del(.inbounds[].streamSettings.sockopt.trustedXForwardedFor)
             | (.outbounds[] | select(.tag == "direct") | .streamSettings.sockopt.tcpFastOpen) = true' "$CONFIG_FILE" > "$TMP_ROOT/old.json"
         mv "$TMP_ROOT/old.json" "$CONFIG_FILE"
         upgrade_config_dns
+        jq -e '[.inbounds[] | select(.protocol == "vless") | .streamSettings.sockopt.trustedXForwardedFor] | all(. == ["X-Forwarded-For"])' "$CONFIG_FILE" >/dev/null
         xray_validate_config_file "$CONFIG_FILE"
         assert_profile_policy "$profile" "$ws"
         jq -e '[.inbounds[] | select(.protocol == "vless") | .sniffing.routeOnly] | all(. == true)' "$CONFIG_FILE" >/dev/null

@@ -15,6 +15,7 @@ class HevTunControllerTest {
         assertTrue(config.contains("port: 19090"))
         assertTrue(config.contains("address: 127.0.0.1"))
         assertTrue(config.contains("udp: 'udp'"))
+        assertTrue(config.contains("pipeline: 'true'"))
         assertTrue(config.contains("tcp-read-write-timeout: 300000"))
     }
 

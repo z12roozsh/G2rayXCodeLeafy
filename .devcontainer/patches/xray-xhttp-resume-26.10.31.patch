@@ -1,0 +1,595 @@
+diff --git a/transport/internet/splithttp/g2ray_frames.go b/transport/internet/splithttp/g2ray_frames.go
+new file mode 100644
+index 0000000..904f6d7
+--- /dev/null
++++ b/transport/internet/splithttp/g2ray_frames.go
+@@ -0,0 +1,513 @@
++package splithttp
++
++import (
++	"context"
++	"encoding/binary"
++	"io"
++	"net/http"
++	"sort"
++	"strconv"
++	"sync"
++	"sync/atomic"
++	"time"
++
++	"github.com/xtls/xray-core/common/net"
++	"github.com/xtls/xray-core/transport/internet/stat"
++)
++
++// GitHub's tunnel edge ends every response 300 seconds after it began, however
++// busy it is, and one that carries no bytes for 100 seconds even sooner. Either
++// used to kill the app connection inside. Peers that both know this protocol
++// frame the download instead: the server keeps what the client has not confirmed
++// and any later GET continues at an exact byte. A peer that does not answer the
++// offer keeps the original raw stream.
++//
++// A frame is a 4 byte length and its payload. Length 0 is a keep-alive and
++// downlinkEndFrame is the real end, so a cut is never mistaken for one.
++const (
++	downlinkFramesHeader  = "X-G2ray-Frames" // offer and acceptance
++	downlinkFramesVersion = "2"
++	downlinkFromHeader    = "X-G2ray-From"  // GET: continue at this offset, or at "next"
++	downlinkAtHeader      = "X-G2ray-At"    // response: offset of the first payload byte
++	downlinkAckHeader     = "X-G2ray-Ack"   // POST: everything before this offset was used
++	downlinkCloseHeader   = "X-G2ray-Close" // POST: the client closed the connection
++
++	downlinkNext     = "next"
++	maxDownlinkFrame = 64 << 10
++	downlinkEndFrame = ^uint32(0)
++
++	downlinkWindow  = 8 << 20 // sent but unconfirmed bytes, also the client's largest buffer
++	downlinkBacklog = 1 << 20 // bytes accepted from the website but not sent yet
++)
++
++// tunable is a duration that tests may change while a connection still ends.
++type tunable struct{ value atomic.Int64 }
++
++func tune(d time.Duration) *tunable {
++	t := &tunable{}
++	t.value.Store(int64(d))
++	return t
++}
++
++func (t *tunable) get() time.Duration { return time.Duration(t.value.Load()) }
++
++var (
++	// Idle streams share one beat so that a phone's radio wakes once for all of
++	// them. At most one beat is skipped, which stays well inside 100 seconds.
++	downlinkHeartbeat = tune(40 * time.Second)
++	// How long a connection waits for a phone that is asleep or out of coverage.
++	downlinkGrace = tune(5 * time.Minute)
++	// The same once everything was sent and only a lost ending could be missing.
++	downlinkEndGrace = tune(time.Minute)
++)
++
++func offersDownlinkFrames(h http.Header) bool {
++	return h.Get(downlinkFramesHeader) == downlinkFramesVersion
++}
++
++// untilBeat returns the time to the next multiple of interval.
++func untilBeat(interval time.Duration) time.Duration {
++	return interval - time.Duration(time.Now().UnixNano())%interval
++}
++
++type framedDownlinkReader struct {
++	io.ReadCloser
++	header [4]byte
++	filled int
++	left   uint32
++	ended  bool
++}
++
++// Read returns io.EOF only after the end frame. Any other ending is a cut.
++func (r *framedDownlinkReader) Read(b []byte) (int, error) {
++	if r.ended {
++		return 0, io.EOF
++	}
++	if len(b) == 0 {
++		return 0, nil
++	}
++	for r.left == 0 {
++		n, err := r.ReadCloser.Read(r.header[r.filled:])
++		r.filled += n
++		if r.filled == len(r.header) {
++			r.filled = 0
++			switch size := binary.BigEndian.Uint32(r.header[:]); {
++			case size == downlinkEndFrame:
++				r.ended = true
++				return 0, io.EOF
++			case size > maxDownlinkFrame:
++				return 0, io.ErrUnexpectedEOF
++			default:
++				r.left = size
++			}
++		}
++		if err != nil && r.left == 0 {
++			return 0, cutError(err)
++		}
++		if err != nil {
++			return 0, io.ErrUnexpectedEOF
++		}
++	}
++	if uint32(len(b)) > r.left {
++		b = b[:r.left]
++	}
++	n, err := r.ReadCloser.Read(b)
++	r.left -= uint32(n)
++	if n > 0 {
++		// Deliver these bytes first. A lasting error comes back on the next read.
++		if err != nil && r.left == 0 && err != io.EOF {
++			return n, cutError(err)
++		}
++		return n, nil
++	}
++	return n, cutError(err)
++}
++
++func cutError(err error) error {
++	if err == io.EOF {
++		return io.ErrUnexpectedEOF
++	}
++	return err
++}
++
++type downlinkChunk struct {
++	offset int64
++	data   []byte
++}
++
++// downlinkAttachment is one GET that carries the stream for a while.
++type downlinkAttachment struct {
++	at   int64 // next offset to send
++	wake chan struct{}
++	stop chan struct{}
++}
++
++// resumableDownlink is the server's end of a download that outlives its GETs.
++type resumableDownlink struct {
++	writeMu sync.Mutex
++
++	mu       sync.Mutex
++	chunks   []downlinkChunk // everything from acked to end
++	acked    int64
++	sent     int64 // position of the current GET, which may repeat bytes
++	reached  int64 // highest offset ever sent
++	end      int64
++	finished bool // the website is done; send the rest and then the end frame
++	ending   bool // the end frame was sent
++	closed   bool
++	current  *downlinkAttachment
++	expiry   *time.Timer
++	onExpire func()
++
++	space chan struct{}
++	done  chan struct{}
++}
++
++func newResumableDownlink(onExpire func()) *resumableDownlink {
++	return &resumableDownlink{onExpire: onExpire, space: make(chan struct{}, 1), done: make(chan struct{})}
++}
++
++func signal(c chan struct{}) {
++	select {
++	case c <- struct{}{}:
++	default:
++	}
++}
++
++func (d *resumableDownlink) Write(b []byte) (int, error) {
++	d.writeMu.Lock()
++	defer d.writeMu.Unlock()
++	written := 0
++	for len(b) > 0 {
++		d.mu.Lock()
++		if d.closed || d.finished {
++			d.mu.Unlock()
++			return written, io.ErrClosedPipe
++		}
++		if d.end-d.acked >= downlinkWindow || d.end-d.sent >= downlinkBacklog {
++			d.mu.Unlock()
++			select {
++			case <-d.space:
++			case <-d.done:
++			}
++			continue
++		}
++		piece := append([]byte(nil), b[:min(len(b), maxDownlinkFrame)]...)
++		d.chunks = append(d.chunks, downlinkChunk{d.end, piece})
++		d.end += int64(len(piece))
++		if d.current != nil {
++			signal(d.current.wake)
++		}
++		d.mu.Unlock()
++		written += len(piece)
++		b = b[len(piece):]
++	}
++	return written, nil
++}
++
++// Close means that nothing more follows. What was written is still delivered.
++func (d *resumableDownlink) Close() error {
++	d.mu.Lock()
++	defer d.mu.Unlock()
++	if !d.finished {
++		d.finished = true
++		signal(d.space)
++		if d.current != nil {
++			signal(d.current.wake)
++		}
++	}
++	return nil
++}
++
++// expire ends the connection for good, whatever is still undelivered.
++func (d *resumableDownlink) expire() {
++	d.mu.Lock()
++	if d.closed {
++		d.mu.Unlock()
++		return
++	}
++	d.closed = true
++	d.chunks = nil
++	if d.expiry != nil {
++		d.expiry.Stop()
++	}
++	close(d.done)
++	d.mu.Unlock()
++	d.onExpire()
++}
++
++func (d *resumableDownlink) ack(offset int64) {
++	d.mu.Lock()
++	defer d.mu.Unlock()
++	if offset <= d.acked || offset > d.reached {
++		return
++	}
++	if d.current != nil && d.current.at < offset {
++		d.leave() // a late GET from the past, which the client no longer reads
++	}
++	d.acked = offset
++	d.sent = max(d.sent, offset)
++	drop := 0
++	for drop < len(d.chunks) && d.chunks[drop].offset+int64(len(d.chunks[drop].data)) <= offset {
++		d.chunks[drop].data = nil
++		drop++
++	}
++	d.chunks = d.chunks[drop:]
++	signal(d.space)
++}
++
++// attach makes a GET the carrier of the stream and retires the previous one.
++// It fails when the requested bytes are gone or never existed.
++func (d *resumableDownlink) attach(from string) (*downlinkAttachment, bool) {
++	d.mu.Lock()
++	defer d.mu.Unlock()
++	at := d.sent
++	if from != downlinkNext {
++		offset, err := strconv.ParseInt(from, 10, 64)
++		// A canceled GET may arrive after its successor and move sent back, so
++		// only reached tells what the client can have.
++		if err != nil || offset < d.acked || offset > d.reached {
++			return nil, false
++		}
++		at = offset
++	}
++	if d.closed {
++		return nil, false
++	}
++	if d.expiry != nil {
++		d.expiry.Stop()
++		d.expiry = nil
++	}
++	if d.current != nil {
++		close(d.current.stop)
++	}
++	d.sent = at
++	signal(d.space) // after a late GET this moves forward again
++	d.current = &downlinkAttachment{at: at, wake: make(chan struct{}, 1), stop: make(chan struct{})}
++	return d.current, true
++}
++
++func (d *resumableDownlink) detach(a *downlinkAttachment) {
++	d.mu.Lock()
++	defer d.mu.Unlock()
++	if d.current == a && !d.closed {
++		d.leave()
++	}
++}
++
++// leave ends the current GET and starts the wait for the next one.
++func (d *resumableDownlink) leave() {
++	close(d.current.stop)
++	d.current = nil
++	grace := downlinkGrace.get()
++	if d.ending {
++		grace = min(grace, downlinkEndGrace.get())
++	}
++	d.expiry = time.AfterFunc(grace, d.expire)
++}
++
++// take fills frame with the next payload. ended reports that nothing follows.
++func (d *resumableDownlink) take(a *downlinkAttachment, frame []byte) (_ []byte, ended bool) {
++	d.mu.Lock()
++	defer d.mu.Unlock()
++	if d.current != a || d.closed {
++		return frame, false
++	}
++	i := sort.Search(len(d.chunks), func(i int) bool {
++		return d.chunks[i].offset+int64(len(d.chunks[i].data)) > a.at
++	})
++	room := maxDownlinkFrame
++	for ; i < len(d.chunks) && room > 0; i++ {
++		data := d.chunks[i].data[a.at-d.chunks[i].offset:]
++		data = data[:min(len(data), room)]
++		frame = append(frame, data...)
++		a.at += int64(len(data))
++		room -= len(data)
++	}
++	if room < maxDownlinkFrame {
++		d.sent = a.at
++		d.reached = max(d.reached, d.sent)
++		signal(d.space)
++		return frame, false
++	}
++	d.ending = d.finished
++	return frame, d.finished
++}
++
++var framePool = sync.Pool{New: func() any { b := make([]byte, 0, 4+maxDownlinkFrame); return &b }}
++
++// serve sends the stream until it ends, this GET is cut or another one takes over.
++func (d *resumableDownlink) serve(ctx context.Context, w http.ResponseWriter, a *downlinkAttachment) {
++	defer d.detach(a)
++	flusher := w.(http.Flusher)
++	send := func(frame []byte) bool {
++		if _, err := w.Write(frame); err != nil {
++			return false
++		}
++		flusher.Flush()
++		return true
++	}
++	interval := downlinkHeartbeat.get()
++	beat := time.NewTimer(untilBeat(interval))
++	defer beat.Stop()
++	last := time.Now()
++	for {
++		pooled := framePool.Get().(*[]byte)
++		frame, ended := d.take(a, (*pooled)[:4])
++		if size := len(frame) - 4; size > 0 {
++			binary.BigEndian.PutUint32(frame, uint32(size))
++			ok := send(frame)
++			framePool.Put(pooled)
++			if !ok {
++				return
++			}
++			last = time.Now()
++			continue
++		}
++		framePool.Put(pooled)
++		if ended {
++			send(binary.BigEndian.AppendUint32(nil, downlinkEndFrame))
++			return
++		}
++		select {
++		case <-a.wake:
++		case <-a.stop:
++			return
++		case <-d.done:
++			return
++		case <-ctx.Done():
++			return
++		case <-beat.C:
++			if time.Since(last) >= interval/2 {
++				if !send([]byte{0, 0, 0, 0}) {
++					return
++				}
++				last = time.Now()
++			}
++			beat.Reset(untilBeat(interval))
++		}
++	}
++}
++
++func writeDownlinkHeader(w http.ResponseWriter, at int64) {
++	w.Header().Set(downlinkFramesHeader, downlinkFramesVersion)
++	w.Header().Set(downlinkAtHeader, strconv.FormatInt(at, 10))
++	w.WriteHeader(http.StatusOK)
++	w.(http.Flusher).Flush()
++}
++
++// serveDownlinkRequest answers requests that belong to an existing resumable
++// download. It never creates a session, so a restarted server says so at once.
++func (h *requestHandler) serveDownlinkRequest(w http.ResponseWriter, r *http.Request, sessionId string) bool {
++	from, ack, closing := r.Header.Get(downlinkFromHeader), r.Header.Get(downlinkAckHeader), r.Header.Get(downlinkCloseHeader)
++	if sessionId == "" || from+ack+closing == "" {
++		return false
++	}
++	w.Header().Set("Cache-Control", "no-store")
++	var d *resumableDownlink
++	if session, ok := h.sessions.Load(sessionId); ok {
++		d = session.(*httpSession).downlink.Load()
++	}
++	if d == nil {
++		w.WriteHeader(http.StatusGone)
++		return true
++	}
++	switch {
++	case closing != "":
++		d.expire()
++	case ack != "":
++		if offset, err := strconv.ParseInt(ack, 10, 64); err == nil {
++			d.ack(offset)
++		}
++	default:
++		a, ok := d.attach(from)
++		if !ok {
++			w.WriteHeader(http.StatusGone)
++			return true
++		}
++		w.Header().Set("X-Accel-Buffering", "no")
++		if !h.config.NoSSEHeader {
++			w.Header().Set("Content-Type", "text/event-stream")
++		}
++		writeDownlinkHeader(w, a.at)
++		d.serve(r.Context(), w, a)
++		return true
++	}
++	w.WriteHeader(http.StatusOK)
++	return true
++}
++
++// serveResumableDownload answers the GET that opens a session's download.
++func (h *requestHandler) serveResumableDownload(w http.ResponseWriter, r *http.Request, sessionId string, session *httpSession, remoteAddr net.Addr) {
++	session.isFullyConnected.Close()
++	localAddr := h.localAddr
++	if la, ok := r.Context().Value(http.LocalAddrContextKey).(net.Addr); ok && la != nil {
++		localAddr = la
++	}
++	// While one lost packet is being resent, those already on the way must wait.
++	session.uploadQueue.waitForResent()
++	conn := &splitConn{reader: session.uploadQueue, remoteAddr: remoteAddr, localAddr: localAddr}
++	d := newResumableDownlink(func() {
++		h.sessions.Delete(sessionId)
++		_ = conn.Close()
++	})
++	conn.writer = d
++	fresh := session.downlink.CompareAndSwap(nil, d)
++	if !fresh {
++		d = session.downlink.Load() // the same GET arrived twice
++	}
++	a, ok := d.attach("0")
++	if !ok {
++		w.WriteHeader(http.StatusGone)
++		return
++	}
++	w.Header().Set("X-Accel-Buffering", "no")
++	w.Header().Set("Cache-Control", "no-store")
++	if !h.config.NoSSEHeader {
++		w.Header().Set("Content-Type", "text/event-stream")
++	}
++	writeDownlinkHeader(w, a.at)
++	if fresh {
++		h.ln.addConn(stat.Connection(conn))
++	}
++	d.serve(r.Context(), w, a)
++}
++
++// acceptedPackets remembers which upload packets arrived. A partly read packet
++// waits in the queue under its own number, so a resent copy must not join it.
++type acceptedPackets struct {
++	mu    sync.Mutex
++	below uint64 // every number below this one arrived
++	above map[uint64]struct{}
++}
++
++const maxWaitingPackets = 1024
++
++// waitForResent must be called before anybody reads the queue.
++func (h *uploadQueue) waitForResent() {
++	if h.waiting.CompareAndSwap(false, true) {
++		h.maxPackets = max(h.maxPackets, maxWaitingPackets)
++	}
++}
++
++func (a *acceptedPackets) add(seq uint64) bool {
++	a.mu.Lock()
++	defer a.mu.Unlock()
++	if _, known := a.above[seq]; known || seq < a.below {
++		return false
++	}
++	if seq != a.below {
++		if a.above == nil {
++			a.above = make(map[uint64]struct{})
++		}
++		a.above[seq] = struct{}{}
++		return true
++	}
++	for a.below++; len(a.above) > 0; a.below++ {
++		if _, known := a.above[a.below]; !known {
++			break
++		}
++		delete(a.above, a.below)
++	}
++	return true
++}
+diff --git a/transport/internet/splithttp/hub.go b/transport/internet/splithttp/hub.go
+index 5ec3173..fdae6e0 100644
+--- a/transport/internet/splithttp/hub.go
++++ b/transport/internet/splithttp/hub.go
+@@ -15,6 +15,7 @@ import (
+ 	"strconv"
+ 	"strings"
+ 	"sync"
++	"sync/atomic"
+ 	"time"
+ 
+ 	"github.com/apernet/quic-go"
+@@ -52,6 +53,7 @@ type httpSession struct {
+ 	// after the client connects, this becomes "done" and the session lives as
+ 	// long as the GET request.
+ 	isFullyConnected *done.Instance
++	downlink         atomic.Pointer[resumableDownlink]
+ }
+ 
+ func (h *requestHandler) upsertSession(sessionId string) *httpSession {
+@@ -181,6 +183,10 @@ func (h *requestHandler) ServeHTTP(writer http.ResponseWriter, request *http.Req
+ 	}
+ 	remoteAddr = http_proto.ApplyTrustedXForwardedFor(request.Header, trustedXFF, remoteAddr)
+ 
++	if h.serveDownlinkRequest(writer, request, sessionId) {
++		return
++	}
++
+ 	var currentSession *httpSession
+ 	if sessionId != "" {
+ 		currentSession = h.upsertSession(sessionId)
+@@ -350,6 +356,10 @@ func (h *requestHandler) ServeHTTP(writer http.ResponseWriter, request *http.Req
+ 
+ 		writer.WriteHeader(http.StatusOK)
+ 	} else if request.Method == "GET" || sessionId == "" { // stream-down, stream-one
++		if sessionId != "" && offersDownlinkFrames(request.Header) {
++			h.serveResumableDownload(writer, request, sessionId, currentSession, remoteAddr)
++			return
++		}
+ 		if sessionId != "" {
+ 			// after GET is done, the connection is finished. disable automatic
+ 			// session reaping, and handle it in defer
+@@ -570,7 +580,9 @@ func ListenXH(ctx context.Context, address net.Address, port net.Port, streamSet
+ 		protocols.SetUnencryptedHTTP2(true)
+ 		l.server = http.Server{
+ 			Handler:           handler,
+-			ReadHeaderTimeout: time.Second * 4,
++			// An edge keeps spare connections. Closing one that was never used
++			// can hit the request that arrives at the same moment.
++			ReadHeaderTimeout: 5 * time.Minute,
+ 			MaxHeaderBytes:    l.config.GetNormalizedServerMaxHeaderBytes(),
+ 			Protocols:         protocols,
+ 			HTTP2:             http2Config,
+diff --git a/transport/internet/splithttp/upload_queue.go b/transport/internet/splithttp/upload_queue.go
+index 8f4a076..ae4df86 100644
+--- a/transport/internet/splithttp/upload_queue.go
++++ b/transport/internet/splithttp/upload_queue.go
+@@ -25,6 +25,8 @@ type uploadQueue struct {
+ 	nextSeq       uint64
+ 	maxPackets    int
+ 	closed        *done.Instance
++	accepted      acceptedPackets
++	waiting       atomic.Bool
+ }
+ 
+ func NewUploadQueue(maxPackets int) *uploadQueue {
+@@ -41,6 +43,9 @@ func (h *uploadQueue) Push(p Packet) error {
+ 	if h.reader.Load() != nil || (p.Reader != nil && !h.reader.CompareAndSwap(nil, p.Reader)) {
+ 		return errors.New("h.reader already exists")
+ 	}
++	if p.Reader == nil && !h.accepted.add(p.Seq) {
++		return nil // resent because the client never saw our answer
++	}
+ 	select {
+ 	case h.pushedPackets <- p: // no panic
+ 		if h.closed.Done() {

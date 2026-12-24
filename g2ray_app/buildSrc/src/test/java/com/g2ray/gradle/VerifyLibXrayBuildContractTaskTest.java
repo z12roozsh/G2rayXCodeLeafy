@@ -43,6 +43,30 @@ public class VerifyLibXrayBuildContractTaskTest {
         """;
     private final String lifecyclePatch = "context.WithTimeout(ctxInner, 8*time.Second) _ = rawConn.Close() case <-ctx.Done(): onClose: cancelRequest cancelStream()";
 
+    @Test public void responsivenessContractRejectsEveryMissingPart() {
+        String build = """
+            git -C $xrayCoreDir apply --check $XrayResponsivenessPatch
+            git -C $xrayCoreDir apply $XrayResponsivenessPatch
+            libxray.xray.responsiveness.patch.sha256=hash
+            g2ray_xhttp_frames_test.go
+            g2ray_xhttp_warm_test.go
+            g2ray_xhttp_resume_test.go
+            g2ray_xhttp_silence_test.go
+            g2ray_tun_quic_test.go
+            go test ./proxy/tun
+            """;
+        String patch = "X-G2ray-Frames resumableDownlinkReader pathWatch getWarmClient xray.tun.reject.quic";
+        VerifyLibXrayBuildContractTask.verifyResponsivenessContract(build, patch);
+        for (String line : build.strip().split("\n")) {
+            assertThrows(line, GradleException.class, () ->
+                VerifyLibXrayBuildContractTask.verifyResponsivenessContract(build.replace(line, ""), patch));
+        }
+        for (String part : patch.split(" ")) {
+            assertThrows(part, GradleException.class, () ->
+                VerifyLibXrayBuildContractTask.verifyResponsivenessContract(build, patch.replace(part, "")));
+        }
+    }
+
     @Test public void acceptsCompleteXhttpLifecycleContract() {
         VerifyLibXrayBuildContractTask.verifyXhttpLifecycleContract(lifecycleScript, lifecyclePatch);
     }

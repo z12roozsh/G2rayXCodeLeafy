@@ -22,6 +22,13 @@ class XhttpSettingsLabelTest {
         assertFalse(custom.contains("xmux"))
     }
 
+    @Test fun codespaceLinksWithoutExtraShowTheTuningTheyActuallyGet() {
+        val codespace = link.replace("sni=edge.example&host=edge.example",
+            "sni=example-space-443.app.github.dev&host=example-space-443.app.github.dev")
+        assertEquals("XHTTP: packet-up / Codespace tuning", xhttpSettingsLabel(codespace))
+        assertEquals("XHTTP: packet-up / custom extra", xhttpSettingsLabel("$codespace&extra=%7B%7D"))
+    }
+
     @Test fun invalidAndOtherTransportsDoNotGetMisleadingXhttpLabels() {
         assertNull(xhttpSettingsLabel("invalid"))
         assertNull(xhttpSettingsLabel(link.replace("type=xhttp", "type=ws")))

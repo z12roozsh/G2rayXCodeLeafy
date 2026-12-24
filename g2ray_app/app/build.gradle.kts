@@ -21,6 +21,7 @@ val libXrayXhttpClosePatch = rootProject.file("scripts/patches/xray-xhttp-close-
 val libXrayWebSocketPatch = rootProject.file("scripts/patches/xray-websocket-integrity-5ca.patch")
 val libXrayVlessCancelPatch = rootProject.file("scripts/patches/xray-vless-cancel-5ca.patch")
 val libXrayXhttpLifecyclePatch = rootProject.file("scripts/patches/xray-xhttp-lifecycle-5ca.patch")
+val libXrayResponsivenessPatch = rootProject.file("scripts/patches/xray-responsiveness-5ca.patch")
 val hevMetadataFile = file("libs/hev.properties")
 val hevJniLibsDirectory = file("src/main/jniLibs")
 val releaseKeystorePath = System.getenv("G2RAY_RELEASE_KEYSTORE")?.trim().orEmpty()
@@ -174,6 +175,7 @@ val verifyLibXrayBuildContract = tasks.register<VerifyLibXrayBuildContractTask>(
     webSocketPatch.set(libXrayWebSocketPatch)
     vlessCancelPatch.set(libXrayVlessCancelPatch)
     xhttpLifecyclePatch.set(libXrayXhttpLifecyclePatch)
+    responsivenessPatch.set(libXrayResponsivenessPatch)
 }
 
 val verifyBundledCore = tasks.register<VerifyLibXrayBundleTask>("verifyBundledCore") {
@@ -189,6 +191,7 @@ val verifyBundledCore = tasks.register<VerifyLibXrayBundleTask>("verifyBundledCo
     webSocketPatch.set(libXrayWebSocketPatch)
     vlessCancelPatch.set(libXrayVlessCancelPatch)
     xhttpLifecyclePatch.set(libXrayXhttpLifecyclePatch)
+    responsivenessPatch.set(libXrayResponsivenessPatch)
     required.set(true)
 }
 

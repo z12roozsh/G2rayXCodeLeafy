@@ -757,6 +757,33 @@ class LiveVpnDeviceTest {
     }
 
     @Test
+    fun selectedProfileRefusesQuicAtOnceSoAppsUseTcp() {
+        val args = InstrumentationRegistry.getArguments()
+        assumeTrue("QUIC refusal requires explicit liveQuic=true", args.getString("liveQuic") == "true")
+        require(args.getString("engine") == VpnEngineMode.XrayNative.storageValue) {
+            "Only the native engine refuses QUIC"
+        }
+        runLiveTest(acceptanceCheck = { _, _ ->
+            withContext(Dispatchers.IO) {
+                DatagramSocket().use { socket ->
+                    socket.connect(InetSocketAddress("1.1.1.1", 443))
+                    socket.soTimeout = 3_000
+                    val startedAt = SystemClock.elapsedRealtime()
+                    socket.send(DatagramPacket(ByteArray(1_200), 1_200))
+                    assertThrows("An app would have waited for its own QUIC timeout",
+                        PortUnreachableException::class.java) {
+                        socket.receive(DatagramPacket(ByteArray(1_500), 1_500))
+                    }
+                    val elapsedMs = SystemClock.elapsedRealtime() - startedAt
+                    assertTrue("QUIC was refused after $elapsedMs ms", elapsedMs < 500)
+                    report("event=quic_refused elapsed_ms=$elapsedMs")
+                }
+                verifyUdpDnsCapture(timeoutMs = 7_000)
+            }
+        })
+    }
+
+    @Test
     fun selectedProfileSustainsPublicEventStream() {
         assumeTrue("Public SSE requires explicit livePublicEventStream=true",
             InstrumentationRegistry.getArguments().getString("livePublicEventStream") == "true")

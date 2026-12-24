@@ -255,7 +255,9 @@ portable rather than simpler.
   extra HEV userspace forwarding hop, verifies the full route, and falls back
   once to HEV if the native packet path cannot become healthy.
 - **HEV** keeps the choice explicit for testing. It uses loopback SOCKS between
-  HEV and Xray and exposes true VPN TUN upload/download counters.
+  HEV and Xray and exposes true VPN TUN upload/download counters. Its SOCKS
+  handshake is pipelined, because HEV 2.17.1 otherwise delays every new
+  connection by 200 ms.
 - **Native** uses Xray's Android TUN inbound directly. It is the default Auto
   data path. When Android exposes per-UID counters, the app shows an explicitly
   approximate rate for it; those counters can include small control-plane bytes
@@ -267,6 +269,34 @@ HEV screen-off case. Fresh connections still worked. Both engines now use
 bounded wake/reverification, and Native also has a coarse physical-byte stall
 hint; neither is a guarantee of stall-free idle resume. See the
 [verification record](DEVICE_VERIFICATION_2026-10-12.md).
+
+The bundled core carries six changes for browsing and app responsiveness:
+
+- It connects its three shared edge connections in the background and replaces
+  them before they run out, so page loads rarely wait for a new TLS handshake.
+- New streams go to the connection with the least traffic instead of a random
+  one. While downloads or uploads occupy the three, it opens more, six at most,
+  so a page does not wait behind a video. A socket holds at most 64 KB of unsent
+  data, so pages stay usable while a photo is being sent.
+- With a server built from the same source, XHTTP connections survive the edge.
+  GitHub ends every response after 300 seconds, and a silent one after 100. The
+  app moves each download before that, or continues at the exact byte after a
+  cut or a network change, and resends uploads that got no answer. An empty frame
+  every 40 seconds keeps quiet connections open. Older servers keep working, but
+  their long connections still drop.
+- With such a server it also notices a connection that died silently. After two
+  quiet seconds during a transfer or an unanswered request it sends a probe, and
+  after three more without any reply it continues elsewhere. While the kernel
+  reports that the other end still confirms data, the line is only slow and the
+  connection stays. The HTTP/2 health check alone needs 35 seconds.
+- GitHub's edge limits requests (1,500 per minute and port on each gateway) and
+  answers 429 above that. Such a request never reached the server, so the app
+  repeats it after a short pause, with any server, instead of dropping the
+  connection.
+- In Native mode (which Auto tries first), blocked QUIC is refused at once, so
+  YouTube and similar apps switch to TCP without a timeout. This is off while
+  custom rules or domain bypass may route UDP 443 elsewhere, and HEV mode does
+  not have it.
 
 Both engines use a 1500-byte Android VPN MTU. The physical network and the
 Codespaces edge still determine the final latency and throughput, so compare
@@ -300,11 +330,11 @@ fingerprints override cipher selection.
 XHTTP links can also carry an `extra` JSON object. The app validates its syntax
 and preserves it for VPN connections, delay tests, and discovered edge variants.
 Different tuning objects remain separate transport templates, so seamless
-failover does not silently mix tuned and untuned profiles. No tuning is injected
-when the imported link has no `extra`. The server's current schema-2 Android
+failover does not silently mix tuned and untuned profiles. When a Codespace link
+has no `extra`, the app applies the same measured upload settings the server
+exports; links to other hosts are left alone. The server's current schema-2 Android
 bundle preserves this field exactly as direct links do. Only the separately
-named `.legacy.json` bundle omits it for older clients. Refresh exports and
-re-import the current bundle to replace older untuned imports. Core-specific settings must still be
+named `.legacy.json` bundle omits it for older clients. Core-specific settings must still be
 accepted by the bundled Xray version, and throughput improvements need phone-side
 measurement rather than an assumption.
 

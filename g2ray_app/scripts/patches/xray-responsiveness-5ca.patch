@@ -1,0 +1,2109 @@
+diff --git a/common/platform/platform.go b/common/platform/platform.go
+index b60b8bd..0dbd44b 100644
+--- a/common/platform/platform.go
++++ b/common/platform/platform.go
+@@ -25,6 +25,8 @@ const (
+ 	XUDPBaseKey          = "xray.xudp.basekey"
+ 
+ 	TunFdKey = "xray.tun.fd"
++
++	TunRejectQUICKey = "xray.tun.reject.quic"
+ )
+ 
+ type EnvFlag struct {
+diff --git a/proxy/tun/stack_gvisor.go b/proxy/tun/stack_gvisor.go
+index 8584616..b2a9856 100644
+--- a/proxy/tun/stack_gvisor.go
++++ b/proxy/tun/stack_gvisor.go
+@@ -6,6 +6,7 @@ import (
+ 
+ 	"github.com/xtls/xray-core/common/errors"
+ 	"github.com/xtls/xray-core/common/net"
++	"github.com/xtls/xray-core/common/platform"
+ 	"gvisor.dev/gvisor/pkg/buffer"
+ 	"gvisor.dev/gvisor/pkg/tcpip"
+ 	"gvisor.dev/gvisor/pkg/tcpip/adapters/gonet"
+@@ -100,7 +101,13 @@ func (t *stackGVisor) Start() error {
+ 
+ 	// Use custom UDP packet handler, instead of strict gVisor forwarder, for FullCone NAT support
+ 	udpForwarder := newUdpConnectionHandler(t.handler.HandleConnection, t.writeRawUDPPacket)
++	rejectQUIC := platform.NewEnvFlag(platform.TunRejectQUICKey).GetValue(func() string { return "0" }) == "1"
+ 	ipStack.SetTransportProtocolHandler(udp.ProtocolNumber, func(id stack.TransportEndpointID, pkt *stack.PacketBuffer) bool {
++		if rejectQUIC && id.LocalPort == 443 {
++			// gVisor answers with ICMP port unreachable. A silently dropped
++			// handshake makes browsers wait before they fall back to TCP.
++			return false
++		}
+ 		data := pkt.Clone().Data().AsRange().ToSlice()
+ 		// if len(data) == 0 {
+ 		// 	return false
+diff --git a/transport/internet/splithttp/client.go b/transport/internet/splithttp/client.go
+index ec3128c..ab2c90a 100644
+--- a/transport/internet/splithttp/client.go
++++ b/transport/internet/splithttp/client.go
+@@ -38,6 +38,11 @@ type DefaultDialerClient struct {
+ 	// pool of net.Conn, created using dialUploadConn
+ 	uploadRawPool  *sync.Pool
+ 	dialUploadConn func(ctxInner context.Context) (net.Conn, error)
++	warmURL        string
++	warming        atomic.Bool
++	liveConns      atomic.Int32
++	unanswered     atomic.Int64 // bytes of uploads without an answer
++	path           pathWatch
+ }
+ 
+ func (c *DefaultDialerClient) IsClosed() bool {
+@@ -45,6 +50,10 @@ func (c *DefaultDialerClient) IsClosed() bool {
+ }
+ 
+ func (c *DefaultDialerClient) OpenStream(ctx context.Context, url string, sessionId string, body io.Reader, uploadOnly bool) (wrc io.ReadCloser, remoteAddr, localAddr net.Addr, err error) {
++	return c.openStream(ctx, url, sessionId, body, uploadOnly, nil)
++}
++
++func (c *DefaultDialerClient) openStream(ctx context.Context, url string, sessionId string, body io.Reader, uploadOnly bool, hooks *downlinkHooks) (wrc io.ReadCloser, remoteAddr, localAddr net.Addr, err error) {
+ 	if err := ctx.Err(); err != nil {
+ 		common.Close(body)
+ 		return nil, nil, nil, err
+@@ -54,12 +63,15 @@ func (c *DefaultDialerClient) OpenStream(ctx context.Context, url string, sessio
+ 	requestCtx, cancelRequest := context.WithCancel(context.WithoutCancel(ctx))
+ 	stopParent := context.AfterFunc(ctx, cancelRequest)
+ 	defer stopParent()
++	connected := func(remote, local net.Addr) {
++		select {
++		case gotConn <- addresses{remote, local}:
++		default:
++		}
++	}
+ 	requestCtx = httptrace.WithClientTrace(requestCtx, &httptrace.ClientTrace{
+ 		GotConn: func(connInfo httptrace.GotConnInfo) {
+-			select {
+-			case gotConn <- addresses{connInfo.Conn.RemoteAddr(), connInfo.Conn.LocalAddr()}:
+-			default:
+-			}
++			connected(connInfo.Conn.RemoteAddr(), connInfo.Conn.LocalAddr())
+ 		},
+ 	})
+ 
+@@ -75,12 +87,38 @@ func (c *DefaultDialerClient) OpenStream(ctx context.Context, url string, sessio
+ 		return nil, nil, nil, err
+ 	}
+ 	c.transportConfig.FillStreamRequest(req, sessionId, "")
++	if hooks != nil {
++		req.Header.Set(downlinkFramesHeader, downlinkFramesVersion)
++	}
+ 
+ 	stream := &WaitReadCloser{wait: done.New(), onClose: cancelRequest}
+ 	wrc = stream
+ 	failed := make(chan error, 1)
+ 	go func() {
+-		resp, err := c.client.Do(req)
++		var resp *http.Response
++		var err error
++		if body == nil {
++			resp, err = c.getUnlessRefused(req)
++		} else {
++			resp, err = c.client.Do(req)
++		}
++		if hooks.known() && requestCtx.Err() == nil && (err != nil || unreachable(resp.StatusCode)) {
++			// A pooled connection died with the request on it, or the edge lost the
++			// server for a moment. Ask again on another connection.
++			if err != nil {
++				c.closed.Store(true)
++			} else {
++				_ = resp.Body.Close()
++			}
++			stream.Set(newResumableDownlinkReader(nil, hooks))
++			// Without a network there was no connection yet, and the caller waits
++			// for its addresses. Only logs use them.
++			connected(&net.TCPAddr{IP: net.AnyIP.IP()}, &net.TCPAddr{IP: net.AnyIP.IP()})
++			return
++		}
++		if hooks != nil {
++			defer hooks.settle(false) // unless the answer accepts it below
++		}
+ 		if err != nil {
+ 			if !uploadOnly && requestCtx.Err() == nil {
+ 				c.closed.Store(true)
+@@ -101,6 +139,14 @@ func (c *DefaultDialerClient) OpenStream(ctx context.Context, url string, sessio
+ 			stream.CloseWithError(errors.New("XHTTP stream ended with status ", resp.StatusCode))
+ 			return
+ 		}
++		if hooks != nil && offersDownlinkFrames(resp.Header) {
++			first := &downlinkCarrier{body: &framedDownlinkReader{ReadCloser: resp.Body}}
++			stream.Set(newResumableDownlinkReader(first, hooks))
++			return
++		}
++		if hooks != nil {
++			resumableServers.Delete(hooks.server)
++		}
+ 		stream.Set(resp.Body)
+ 	}()
+ 
+@@ -120,6 +166,9 @@ func (c *DefaultDialerClient) OpenStream(ctx context.Context, url string, sessio
+ }
+ 
+ func (c *DefaultDialerClient) PostPacket(ctx context.Context, url string, sessionId string, seqStr string, payload buf.MultiBuffer) error {
++	size := int64(payload.Len())
++	c.unanswered.Add(size)
++	defer c.unanswered.Add(-size)
+ 	method := c.transportConfig.GetNormalizedUplinkHTTPMethod()
+ 	req, err := http.NewRequestWithContext(ctx, method, url, nil)
+ 	if err != nil {
+@@ -133,7 +182,7 @@ func (c *DefaultDialerClient) PostPacket(ctx context.Context, url string, sessio
+ 	}
+ 
+ 	if c.httpVersion != "1.1" {
+-		resp, err := c.client.Do(req)
++		resp, err := c.path.do(c.client, req)
+ 		if err != nil {
+ 			if ctx.Err() == nil {
+ 				c.closed.Store(true)
+@@ -145,7 +194,7 @@ func (c *DefaultDialerClient) PostPacket(ctx context.Context, url string, sessio
+ 		defer resp.Body.Close()
+ 
+ 		if resp.StatusCode != 200 {
+-			return errors.New("bad status code:", resp.Status)
++			return statusError(resp.StatusCode)
+ 		}
+ 	} else {
+ 		// stringify the entire HTTP/1.1 request so it can be
+diff --git a/transport/internet/splithttp/dialer.go b/transport/internet/splithttp/dialer.go
+index 0e52a42..92615fb 100644
+--- a/transport/internet/splithttp/dialer.go
++++ b/transport/internet/splithttp/dialer.go
+@@ -117,7 +117,7 @@ func createHTTPClient(dest net.Destination, streamSettings *internet.MemoryStrea
+ 
+ 	transportConfig := streamSettings.ProtocolSettings.(*Config)
+ 
+-	dialContext := func(ctxInner context.Context) (net.Conn, error) {
++	dialSocket := func(ctxInner context.Context, socket *net.Conn) (net.Conn, error) {
+ 		// HTTP/2 can share a physical dial between requests. Bound that dial
+ 		// independently; an individual stream must never close a shared socket.
+ 		ctxInner, cancel := context.WithTimeout(ctxInner, 8*time.Second)
+@@ -127,6 +127,7 @@ func createHTTPClient(dest net.Destination, streamSettings *internet.MemoryStrea
+ 			return nil, err
+ 		}
+ 		rawConn := conn
++		*socket = rawConn
+ 		ready := false
+ 		defer func() {
+ 			if !ready {
+@@ -172,6 +173,10 @@ func createHTTPClient(dest net.Destination, streamSettings *internet.MemoryStrea
+ 
+ 		return conn, nil
+ 	}
++	dialContext := func(ctxInner context.Context) (net.Conn, error) {
++		var socket net.Conn
++		return dialSocket(ctxInner, &socket)
++	}
+ 
+ 	var keepAlivePeriod time.Duration
+ 	if streamSettings.ProtocolSettings.(*Config).Xmux != nil {
+@@ -179,6 +184,7 @@ func createHTTPClient(dest net.Destination, streamSettings *internet.MemoryStrea
+ 	}
+ 
+ 	var transport http.RoundTripper
++	client := &DefaultDialerClient{}
+ 
+ 	if httpVersion == "3" {
+ 		quicParams := streamSettings.QuicParams
+@@ -306,7 +312,16 @@ func createHTTPClient(dest net.Destination, streamSettings *internet.MemoryStrea
+ 		}
+ 		transport = &http2.Transport{
+ 			DialTLSContext: func(ctxInner context.Context, network string, addr string, cfg *gotls.Config) (net.Conn, error) {
+-				return dialContext(ctxInner)
++				var socket net.Conn
++				conn, err := dialSocket(ctxInner, &socket)
++				if err != nil {
++					return nil, err
++				}
++				limitUnsent(socket)
++				client.liveConns.Add(1)
++				tracked := &trackedConn{Conn: conn, raw: socket, live: &client.liveConns, path: &client.path}
++				client.path.add(tracked)
++				return tracked, nil
+ 			},
+ 			IdleConnTimeout: net.ConnIdleTimeout,
+ 			ReadIdleTimeout: keepAlivePeriod,
+@@ -326,14 +341,26 @@ func createHTTPClient(dest net.Destination, streamSettings *internet.MemoryStrea
+ 		}
+ 	}
+ 
+-	client := &DefaultDialerClient{
+-		transportConfig: transportConfig,
+-		client: &http.Client{
+-			Transport: transport,
+-		},
+-		httpVersion:    httpVersion,
+-		uploadRawPool:  &sync.Pool{},
+-		dialUploadConn: dialContext,
++	client.transportConfig = transportConfig
++	client.client = &http.Client{Transport: transport}
++	client.httpVersion = httpVersion
++	client.uploadRawPool = &sync.Pool{}
++	client.dialUploadConn = dialContext
++	if httpVersion == "2" {
++		warmURL := url.URL{Scheme: "https", Host: transportConfig.Host, Path: transportConfig.GetNormalizedPath()}
++		if warmURL.Host == "" && tlsConfig != nil {
++			warmURL.Host = tlsConfig.ServerName
++		}
++		if warmURL.Host == "" && realityConfig != nil {
++			warmURL.Host = realityConfig.ServerName
++		}
++		if warmURL.Host == "" {
++			warmURL.Host = dest.Address.String()
++		}
++		client.warmURL = warmURL.String()
++		client.path.server = streamSettings
++		client.path.probe = client.askServer
++		client.path.lost = func() { client.closed.Store(true) }
+ 	}
+ 
+ 	return client
+@@ -403,6 +430,7 @@ func Dial(ctx context.Context, dest net.Destination, streamSettings *internet.Me
+ 	requestURL2 := requestURL
+ 	httpClient2 := httpClient
+ 	xmuxClient2 := xmuxClient
++	downloadDest, downloadSettings := dest, streamSettings
+ 	if transportConfiguration.DownloadSettings != nil {
+ 		globalDialerAccess.Lock()
+ 		if streamSettings.DownloadSettings == nil {
+@@ -445,6 +473,7 @@ func Dial(ctx context.Context, dest net.Destination, streamSettings *internet.Me
+ 		requestURL2.Path = config2.GetNormalizedPath()
+ 		requestURL2.RawQuery = config2.GetNormalizedQuery()
+ 		httpClient2, xmuxClient2 = getHTTPClient(ctx, dest2, memory2)
++		downloadDest, downloadSettings = dest2, memory2
+ 		errors.LogInfo(ctx, fmt.Sprintf("XHTTP is downloading from %s, mode %s, HTTP version %s, host %s", dest2, "stream-down", httpVersion2, requestURL2.Host))
+ 	}
+ 
+@@ -487,6 +516,7 @@ func Dial(ctx context.Context, dest net.Destination, streamSettings *internet.Me
+ 	}()
+ 
+ 	var err error
++	var hooks *downlinkHooks
+ 	if mode == "stream-one" {
+ 		requestURL.Path = transportConfiguration.GetNormalizedPath()
+ 		if xmuxClient != nil {
+@@ -502,7 +532,16 @@ func Dial(ctx context.Context, dest net.Destination, streamSettings *internet.Me
+ 		if xmuxClient2 != nil {
+ 			xmuxClient2.LeftRequests.Add(-1)
+ 		}
+-		conn.reader, conn.remoteAddr, conn.localAddr, err = httpClient2.OpenStream(ctx, requestURL2.String(), sessionId, nil, false)
++		if direct, ok := httpClient2.(*DefaultDialerClient); ok {
++			// HTTP/1.1 uploads do not wait for each answer, so a lost one is never
++			// noticed. A download that outlived it would leave the app waiting.
++			if direct.httpVersion != "1.1" && httpVersion != "1.1" {
++				hooks = newDownlinkHooks(ctx, downloadDest, downloadSettings, requestURL2.String(), sessionId)
++			}
++			conn.reader, conn.remoteAddr, conn.localAddr, err = direct.openStream(ctx, requestURL2.String(), sessionId, nil, false, hooks)
++		} else {
++			conn.reader, conn.remoteAddr, conn.localAddr, err = httpClient2.OpenStream(ctx, requestURL2.String(), sessionId, nil, false)
++		}
+ 		if err != nil { // browser dialer only
+ 			return nil, err
+ 		}
+@@ -544,6 +583,7 @@ func Dial(ctx context.Context, dest net.Destination, streamSettings *internet.Me
+ 		defer uploadPipeReader.Interrupt()
+ 		var seq int64
+ 		var lastWrite time.Time
++		var gate uploadGate
+ 
+ 		dynamicHTTPClient := httpClient
+ 		dynamicXmuxClient := xmuxClient
+@@ -587,6 +627,7 @@ func Dial(ctx context.Context, dest net.Destination, streamSettings *internet.Me
+ 					}
+ 				}
+ 
++				gate.wait(streamCtx)
+ 				lastWrite = time.Now()
+ 
+ 				if dynamicXmuxClient != nil && (dynamicXmuxClient.LeftRequests.Add(-1) <= 0 ||
+@@ -594,14 +635,17 @@ func Dial(ctx context.Context, dest net.Destination, streamSettings *internet.Me
+ 					dynamicHTTPClient, dynamicXmuxClient = getHTTPClient(ctx, dest, streamSettings)
+ 				}
+ 
++				payload := make([]byte, chunk.Len())
++				chunk.Copy(payload)
++				buf.ReleaseMulti(chunk)
++
+ 				go func(hClient DialerClient) {
+-					err := hClient.PostPacket(
+-						ctx,
+-						requestURL.String(),
+-						sessionId,
+-						seqStr,
+-						chunk,
+-					)
++					err := hooks.postReliably(streamCtx, &gate, payload, hClient, func() DialerClient {
++						client, _ := getHTTPClient(ctx, dest, streamSettings)
++						return client
++					}, func(client DialerClient, packet buf.MultiBuffer) error {
++						return client.PostPacket(ctx, requestURL.String(), sessionId, seqStr, packet)
++					})
+ 					wroteRequest.Close()
+ 					if err != nil {
+ 						errors.LogInfoInner(ctx, err, "failed to send upload")
+diff --git a/transport/internet/splithttp/g2ray_frames.go b/transport/internet/splithttp/g2ray_frames.go
+new file mode 100644
+index 0000000..904f6d7
+--- /dev/null
++++ b/transport/internet/splithttp/g2ray_frames.go
+@@ -0,0 +1,513 @@
++package splithttp
++
++import (
++	"context"
++	"encoding/binary"
++	"io"
++	"net/http"
++	"sort"
++	"strconv"
++	"sync"
++	"sync/atomic"
++	"time"
++
++	"github.com/xtls/xray-core/common/net"
++	"github.com/xtls/xray-core/transport/internet/stat"
++)
++
++// GitHub's tunnel edge ends every response 300 seconds after it began, however
++// busy it is, and one that carries no bytes for 100 seconds even sooner. Either
++// used to kill the app connection inside. Peers that both know this protocol
++// frame the download instead: the server keeps what the client has not confirmed
++// and any later GET continues at an exact byte. A peer that does not answer the
++// offer keeps the original raw stream.
++//
++// A frame is a 4 byte length and its payload. Length 0 is a keep-alive and
++// downlinkEndFrame is the real end, so a cut is never mistaken for one.
++const (
++	downlinkFramesHeader  = "X-G2ray-Frames" // offer and acceptance
++	downlinkFramesVersion = "2"
++	downlinkFromHeader    = "X-G2ray-From"  // GET: continue at this offset, or at "next"
++	downlinkAtHeader      = "X-G2ray-At"    // response: offset of the first payload byte
++	downlinkAckHeader     = "X-G2ray-Ack"   // POST: everything before this offset was used
++	downlinkCloseHeader   = "X-G2ray-Close" // POST: the client closed the connection
++
++	downlinkNext     = "next"
++	maxDownlinkFrame = 64 << 10
++	downlinkEndFrame = ^uint32(0)
++
++	downlinkWindow  = 8 << 20 // sent but unconfirmed bytes, also the client's largest buffer
++	downlinkBacklog = 1 << 20 // bytes accepted from the website but not sent yet
++)
++
++// tunable is a duration that tests may change while a connection still ends.
++type tunable struct{ value atomic.Int64 }
++
++func tune(d time.Duration) *tunable {
++	t := &tunable{}
++	t.value.Store(int64(d))
++	return t
++}
++
++func (t *tunable) get() time.Duration { return time.Duration(t.value.Load()) }
++
++var (
++	// Idle streams share one beat so that a phone's radio wakes once for all of
++	// them. At most one beat is skipped, which stays well inside 100 seconds.
++	downlinkHeartbeat = tune(40 * time.Second)
++	// How long a connection waits for a phone that is asleep or out of coverage.
++	downlinkGrace = tune(5 * time.Minute)
++	// The same once everything was sent and only a lost ending could be missing.
++	downlinkEndGrace = tune(time.Minute)
++)
++
++func offersDownlinkFrames(h http.Header) bool {
++	return h.Get(downlinkFramesHeader) == downlinkFramesVersion
++}
++
++// untilBeat returns the time to the next multiple of interval.
++func untilBeat(interval time.Duration) time.Duration {
++	return interval - time.Duration(time.Now().UnixNano())%interval
++}
++
++type framedDownlinkReader struct {
++	io.ReadCloser
++	header [4]byte
++	filled int
++	left   uint32
++	ended  bool
++}
++
++// Read returns io.EOF only after the end frame. Any other ending is a cut.
++func (r *framedDownlinkReader) Read(b []byte) (int, error) {
++	if r.ended {
++		return 0, io.EOF
++	}
++	if len(b) == 0 {
++		return 0, nil
++	}
++	for r.left == 0 {
++		n, err := r.ReadCloser.Read(r.header[r.filled:])
++		r.filled += n
++		if r.filled == len(r.header) {
++			r.filled = 0
++			switch size := binary.BigEndian.Uint32(r.header[:]); {
++			case size == downlinkEndFrame:
++				r.ended = true
++				return 0, io.EOF
++			case size > maxDownlinkFrame:
++				return 0, io.ErrUnexpectedEOF
++			default:
++				r.left = size
++			}
++		}
++		if err != nil && r.left == 0 {
++			return 0, cutError(err)
++		}
++		if err != nil {
++			return 0, io.ErrUnexpectedEOF
++		}
++	}
++	if uint32(len(b)) > r.left {
++		b = b[:r.left]
++	}
++	n, err := r.ReadCloser.Read(b)
++	r.left -= uint32(n)
++	if n > 0 {
++		// Deliver these bytes first. A lasting error comes back on the next read.
++		if err != nil && r.left == 0 && err != io.EOF {
++			return n, cutError(err)
++		}
++		return n, nil
++	}
++	return n, cutError(err)
++}
++
++func cutError(err error) error {
++	if err == io.EOF {
++		return io.ErrUnexpectedEOF
++	}
++	return err
++}
++
++type downlinkChunk struct {
++	offset int64
++	data   []byte
++}
++
++// downlinkAttachment is one GET that carries the stream for a while.
++type downlinkAttachment struct {
++	at   int64 // next offset to send
++	wake chan struct{}
++	stop chan struct{}
++}
++
++// resumableDownlink is the server's end of a download that outlives its GETs.
++type resumableDownlink struct {
++	writeMu sync.Mutex
++
++	mu       sync.Mutex
++	chunks   []downlinkChunk // everything from acked to end
++	acked    int64
++	sent     int64 // position of the current GET, which may repeat bytes
++	reached  int64 // highest offset ever sent
++	end      int64
++	finished bool // the website is done; send the rest and then the end frame
++	ending   bool // the end frame was sent
++	closed   bool
++	current  *downlinkAttachment
++	expiry   *time.Timer
++	onExpire func()
++
++	space chan struct{}
++	done  chan struct{}
++}
++
++func newResumableDownlink(onExpire func()) *resumableDownlink {
++	return &resumableDownlink{onExpire: onExpire, space: make(chan struct{}, 1), done: make(chan struct{})}
++}
++
++func signal(c chan struct{}) {
++	select {
++	case c <- struct{}{}:
++	default:
++	}
++}
++
++func (d *resumableDownlink) Write(b []byte) (int, error) {
++	d.writeMu.Lock()
++	defer d.writeMu.Unlock()
++	written := 0
++	for len(b) > 0 {
++		d.mu.Lock()
++		if d.closed || d.finished {
++			d.mu.Unlock()
++			return written, io.ErrClosedPipe
++		}
++		if d.end-d.acked >= downlinkWindow || d.end-d.sent >= downlinkBacklog {
++			d.mu.Unlock()
++			select {
++			case <-d.space:
++			case <-d.done:
++			}
++			continue
++		}
++		piece := append([]byte(nil), b[:min(len(b), maxDownlinkFrame)]...)
++		d.chunks = append(d.chunks, downlinkChunk{d.end, piece})
++		d.end += int64(len(piece))
++		if d.current != nil {
++			signal(d.current.wake)
++		}
++		d.mu.Unlock()
++		written += len(piece)
++		b = b[len(piece):]
++	}
++	return written, nil
++}
++
++// Close means that nothing more follows. What was written is still delivered.
++func (d *resumableDownlink) Close() error {
++	d.mu.Lock()
++	defer d.mu.Unlock()
++	if !d.finished {
++		d.finished = true
++		signal(d.space)
++		if d.current != nil {
++			signal(d.current.wake)
++		}
++	}
++	return nil
++}
++
++// expire ends the connection for good, whatever is still undelivered.
++func (d *resumableDownlink) expire() {
++	d.mu.Lock()
++	if d.closed {
++		d.mu.Unlock()
++		return
++	}
++	d.closed = true
++	d.chunks = nil
++	if d.expiry != nil {
++		d.expiry.Stop()
++	}
++	close(d.done)
++	d.mu.Unlock()
++	d.onExpire()
++}
++
++func (d *resumableDownlink) ack(offset int64) {
++	d.mu.Lock()
++	defer d.mu.Unlock()
++	if offset <= d.acked || offset > d.reached {
++		return
++	}
++	if d.current != nil && d.current.at < offset {
++		d.leave() // a late GET from the past, which the client no longer reads
++	}
++	d.acked = offset
++	d.sent = max(d.sent, offset)
++	drop := 0
++	for drop < len(d.chunks) && d.chunks[drop].offset+int64(len(d.chunks[drop].data)) <= offset {
++		d.chunks[drop].data = nil
++		drop++
++	}
++	d.chunks = d.chunks[drop:]
++	signal(d.space)
++}
++
++// attach makes a GET the carrier of the stream and retires the previous one.
++// It fails when the requested bytes are gone or never existed.
++func (d *resumableDownlink) attach(from string) (*downlinkAttachment, bool) {
++	d.mu.Lock()
++	defer d.mu.Unlock()
++	at := d.sent
++	if from != downlinkNext {
++		offset, err := strconv.ParseInt(from, 10, 64)
++		// A canceled GET may arrive after its successor and move sent back, so
++		// only reached tells what the client can have.
++		if err != nil || offset < d.acked || offset > d.reached {
++			return nil, false
++		}
++		at = offset
++	}
++	if d.closed {
++		return nil, false
++	}
++	if d.expiry != nil {
++		d.expiry.Stop()
++		d.expiry = nil
++	}
++	if d.current != nil {
++		close(d.current.stop)
++	}
++	d.sent = at
++	signal(d.space) // after a late GET this moves forward again
++	d.current = &downlinkAttachment{at: at, wake: make(chan struct{}, 1), stop: make(chan struct{})}
++	return d.current, true
++}
++
++func (d *resumableDownlink) detach(a *downlinkAttachment) {
++	d.mu.Lock()
++	defer d.mu.Unlock()
++	if d.current == a && !d.closed {
++		d.leave()
++	}
++}
++
++// leave ends the current GET and starts the wait for the next one.
++func (d *resumableDownlink) leave() {
++	close(d.current.stop)
++	d.current = nil
++	grace := downlinkGrace.get()
++	if d.ending {
++		grace = min(grace, downlinkEndGrace.get())
++	}
++	d.expiry = time.AfterFunc(grace, d.expire)
++}
++
++// take fills frame with the next payload. ended reports that nothing follows.
++func (d *resumableDownlink) take(a *downlinkAttachment, frame []byte) (_ []byte, ended bool) {
++	d.mu.Lock()
++	defer d.mu.Unlock()
++	if d.current != a || d.closed {
++		return frame, false
++	}
++	i := sort.Search(len(d.chunks), func(i int) bool {
++		return d.chunks[i].offset+int64(len(d.chunks[i].data)) > a.at
++	})
++	room := maxDownlinkFrame
++	for ; i < len(d.chunks) && room > 0; i++ {
++		data := d.chunks[i].data[a.at-d.chunks[i].offset:]
++		data = data[:min(len(data), room)]
++		frame = append(frame, data...)
++		a.at += int64(len(data))
++		room -= len(data)
++	}
++	if room < maxDownlinkFrame {
++		d.sent = a.at
++		d.reached = max(d.reached, d.sent)
++		signal(d.space)
++		return frame, false
++	}
++	d.ending = d.finished
++	return frame, d.finished
++}
++
++var framePool = sync.Pool{New: func() any { b := make([]byte, 0, 4+maxDownlinkFrame); return &b }}
++
++// serve sends the stream until it ends, this GET is cut or another one takes over.
++func (d *resumableDownlink) serve(ctx context.Context, w http.ResponseWriter, a *downlinkAttachment) {
++	defer d.detach(a)
++	flusher := w.(http.Flusher)
++	send := func(frame []byte) bool {
++		if _, err := w.Write(frame); err != nil {
++			return false
++		}
++		flusher.Flush()
++		return true
++	}
++	interval := downlinkHeartbeat.get()
++	beat := time.NewTimer(untilBeat(interval))
++	defer beat.Stop()
++	last := time.Now()
++	for {
++		pooled := framePool.Get().(*[]byte)
++		frame, ended := d.take(a, (*pooled)[:4])
++		if size := len(frame) - 4; size > 0 {
++			binary.BigEndian.PutUint32(frame, uint32(size))
++			ok := send(frame)
++			framePool.Put(pooled)
++			if !ok {
++				return
++			}
++			last = time.Now()
++			continue
++		}
++		framePool.Put(pooled)
++		if ended {
++			send(binary.BigEndian.AppendUint32(nil, downlinkEndFrame))
++			return
++		}
++		select {
++		case <-a.wake:
++		case <-a.stop:
++			return
++		case <-d.done:
++			return
++		case <-ctx.Done():
++			return
++		case <-beat.C:
++			if time.Since(last) >= interval/2 {
++				if !send([]byte{0, 0, 0, 0}) {
++					return
++				}
++				last = time.Now()
++			}
++			beat.Reset(untilBeat(interval))
++		}
++	}
++}
++
++func writeDownlinkHeader(w http.ResponseWriter, at int64) {
++	w.Header().Set(downlinkFramesHeader, downlinkFramesVersion)
++	w.Header().Set(downlinkAtHeader, strconv.FormatInt(at, 10))
++	w.WriteHeader(http.StatusOK)
++	w.(http.Flusher).Flush()
++}
++
++// serveDownlinkRequest answers requests that belong to an existing resumable
++// download. It never creates a session, so a restarted server says so at once.
++func (h *requestHandler) serveDownlinkRequest(w http.ResponseWriter, r *http.Request, sessionId string) bool {
++	from, ack, closing := r.Header.Get(downlinkFromHeader), r.Header.Get(downlinkAckHeader), r.Header.Get(downlinkCloseHeader)
++	if sessionId == "" || from+ack+closing == "" {
++		return false
++	}
++	w.Header().Set("Cache-Control", "no-store")
++	var d *resumableDownlink
++	if session, ok := h.sessions.Load(sessionId); ok {
++		d = session.(*httpSession).downlink.Load()
++	}
++	if d == nil {
++		w.WriteHeader(http.StatusGone)
++		return true
++	}
++	switch {
++	case closing != "":
++		d.expire()
++	case ack != "":
++		if offset, err := strconv.ParseInt(ack, 10, 64); err == nil {
++			d.ack(offset)
++		}
++	default:
++		a, ok := d.attach(from)
++		if !ok {
++			w.WriteHeader(http.StatusGone)
++			return true
++		}
++		w.Header().Set("X-Accel-Buffering", "no")
++		if !h.config.NoSSEHeader {
++			w.Header().Set("Content-Type", "text/event-stream")
++		}
++		writeDownlinkHeader(w, a.at)
++		d.serve(r.Context(), w, a)
++		return true
++	}
++	w.WriteHeader(http.StatusOK)
++	return true
++}
++
++// serveResumableDownload answers the GET that opens a session's download.
++func (h *requestHandler) serveResumableDownload(w http.ResponseWriter, r *http.Request, sessionId string, session *httpSession, remoteAddr net.Addr) {
++	session.isFullyConnected.Close()
++	localAddr := h.localAddr
++	if la, ok := r.Context().Value(http.LocalAddrContextKey).(net.Addr); ok && la != nil {
++		localAddr = la
++	}
++	// While one lost packet is being resent, those already on the way must wait.
++	session.uploadQueue.waitForResent()
++	conn := &splitConn{reader: session.uploadQueue, remoteAddr: remoteAddr, localAddr: localAddr}
++	d := newResumableDownlink(func() {
++		h.sessions.Delete(sessionId)
++		_ = conn.Close()
++	})
++	conn.writer = d
++	fresh := session.downlink.CompareAndSwap(nil, d)
++	if !fresh {
++		d = session.downlink.Load() // the same GET arrived twice
++	}
++	a, ok := d.attach("0")
++	if !ok {
++		w.WriteHeader(http.StatusGone)
++		return
++	}
++	w.Header().Set("X-Accel-Buffering", "no")
++	w.Header().Set("Cache-Control", "no-store")
++	if !h.config.NoSSEHeader {
++		w.Header().Set("Content-Type", "text/event-stream")
++	}
++	writeDownlinkHeader(w, a.at)
++	if fresh {
++		h.ln.addConn(stat.Connection(conn))
++	}
++	d.serve(r.Context(), w, a)
++}
++
++// acceptedPackets remembers which upload packets arrived. A partly read packet
++// waits in the queue under its own number, so a resent copy must not join it.
++type acceptedPackets struct {
++	mu    sync.Mutex
++	below uint64 // every number below this one arrived
++	above map[uint64]struct{}
++}
++
++const maxWaitingPackets = 1024
++
++// waitForResent must be called before anybody reads the queue.
++func (h *uploadQueue) waitForResent() {
++	if h.waiting.CompareAndSwap(false, true) {
++		h.maxPackets = max(h.maxPackets, maxWaitingPackets)
++	}
++}
++
++func (a *acceptedPackets) add(seq uint64) bool {
++	a.mu.Lock()
++	defer a.mu.Unlock()
++	if _, known := a.above[seq]; known || seq < a.below {
++		return false
++	}
++	if seq != a.below {
++		if a.above == nil {
++			a.above = make(map[uint64]struct{})
++		}
++		a.above[seq] = struct{}{}
++		return true
++	}
++	for a.below++; len(a.above) > 0; a.below++ {
++		if _, known := a.above[a.below]; !known {
++			break
++		}
++		delete(a.above, a.below)
++	}
++	return true
++}
+diff --git a/transport/internet/splithttp/g2ray_path.go b/transport/internet/splithttp/g2ray_path.go
+new file mode 100644
+index 0000000..b2c887e
+--- /dev/null
++++ b/transport/internet/splithttp/g2ray_path.go
+@@ -0,0 +1,318 @@
++package splithttp
++
++import (
++	"context"
++	"io"
++	"net/http"
++	"sync"
++	"sync/atomic"
++	"time"
++
++	"github.com/xtls/xray-core/common/errors"
++	"github.com/xtls/xray-core/common/net"
++)
++
++// Mobile networks and censors often drop a connection without telling anybody.
++// The HTTP/2 health check needs 35 seconds to see that. A resumable download can
++// move at once, so a connection that owes an answer is asked much earlier.
++var (
++	pathQuiet      = tune(2 * time.Second)        // silence that makes a busy connection suspect
++	pathAnswer     = tune(3 * time.Second)        // time to answer the question
++	pathSuspicious = tune(500 * time.Millisecond) // when to ask the other connections as well
++)
++
++// pathStrikes counts connections given up shortly after each other. Each one
++// doubles the patience, so a network that is only very slow keeps working.
++var pathStrikes struct {
++	sync.Mutex
++	count int
++	last  time.Time
++}
++
++const pathStrikeMemory = 30 * time.Second
++
++func pathPatience() (answer time.Duration, strikes int) {
++	pathStrikes.Lock()
++	defer pathStrikes.Unlock()
++	if time.Since(pathStrikes.last) > pathStrikeMemory {
++		pathStrikes.count = 0
++	}
++	return pathAnswer.get() << min(pathStrikes.count, 2), pathStrikes.count
++}
++
++func setPathStrikes(count int) {
++	pathStrikes.Lock()
++	defer pathStrikes.Unlock()
++	pathStrikes.count, pathStrikes.last = count, time.Now()
++}
++
++// Smaller reads are answers to pings and keep-alives, not a transfer that stopped.
++const pathDataSize = 512
++
++var pathWatches sync.Map // *pathWatch of every connected client
++
++// ackedBytes counts what the other end of a socket has confirmed, 0 if unknown.
++// While this moves, the line is slow but alive, and the question itself may
++// still wait behind an upload.
++var ackedBytes atomic.Value
++
++type ackCounter func(net.Conn) uint64
++
++func init() { ackedBytes.Store(ackCounter(socketAcked)) }
++
++// pathWatch follows the physical connection of one pooled client.
++type pathWatch struct {
++	server any // key of resumableServers
++	probe  func(ctx context.Context) error
++	lost   func()
++
++	mu       sync.Mutex
++	conns    map[*trackedConn]struct{}
++	lastRead time.Time
++	waiting  int       // requests without an answer
++	since    time.Time // start of the oldest wait
++	data     bool      // a transfer was seen since the last question
++	timer    *time.Timer
++	asking   bool
++
++	fresh, before int64 // bytes read in this and the previous trafficWindow
++	freshSince    time.Time
++}
++
++// trafficWindow is long enough for a transfer that others starve for a moment.
++const trafficWindow = 2 * time.Second
++
++func (w *pathWatch) countRead(n int, now time.Time) {
++	if age := now.Sub(w.freshSince); age >= trafficWindow {
++		w.before = 0
++		if age < 2*trafficWindow {
++			w.before = w.fresh
++		}
++		w.fresh, w.freshSince = 0, now
++	}
++	w.fresh += int64(n)
++}
++
++// downloaded returns the bytes read in the last two to four seconds.
++func (w *pathWatch) downloaded() int64 {
++	w.mu.Lock()
++	defer w.mu.Unlock()
++	w.countRead(0, time.Now())
++	return w.before + w.fresh
++}
++
++func (w *pathWatch) add(c *trackedConn) {
++	w.mu.Lock()
++	defer w.mu.Unlock()
++	if w.conns == nil {
++		w.conns = make(map[*trackedConn]struct{})
++	}
++	w.conns[c] = struct{}{}
++	w.lastRead = time.Now()
++	pathWatches.Store(w, w.server)
++	w.arm()
++}
++
++func (w *pathWatch) remove(c *trackedConn) {
++	w.mu.Lock()
++	defer w.mu.Unlock()
++	delete(w.conns, c)
++	if len(w.conns) == 0 {
++		pathWatches.Delete(w)
++	}
++}
++
++func (w *pathWatch) read(n int) {
++	w.mu.Lock()
++	defer w.mu.Unlock()
++	w.lastRead = time.Now()
++	w.countRead(n, w.lastRead)
++	if n >= pathDataSize && !w.asking {
++		w.data = true
++		w.arm()
++	}
++}
++
++// do sends a request that the server answers without waiting for a website.
++func (w *pathWatch) do(client *http.Client, req *http.Request) (*http.Response, error) {
++	w.mu.Lock()
++	if w.waiting++; w.waiting == 1 {
++		w.since = time.Now()
++	}
++	w.arm()
++	w.mu.Unlock()
++	resp, err := client.Do(req)
++	w.mu.Lock()
++	w.waiting--
++	w.mu.Unlock()
++	if err == nil && resp.StatusCode == http.StatusOK { // the edge also answers for a stopped server
++		serverAnswered()
++	}
++	return resp, err
++}
++
++func (w *pathWatch) arm() {
++	if w.timer == nil && !w.asking && len(w.conns) > 0 && w.server != nil {
++		w.timer = time.AfterFunc(pathQuiet.get(), w.check)
++	}
++}
++
++func (w *pathWatch) silence() time.Duration {
++	start := w.lastRead
++	if w.waiting > 0 && !w.data && w.since.After(start) {
++		start = w.since
++	}
++	return time.Since(start)
++}
++
++func (w *pathWatch) check() {
++	w.mu.Lock()
++	defer w.mu.Unlock()
++	w.timer = nil
++	if w.asking || len(w.conns) == 0 || (w.waiting == 0 && !w.data) {
++		return
++	}
++	if _, resumable := resumableServers.Load(w.server); !resumable {
++		w.data = false
++		return
++	}
++	if left := pathQuiet.get() - w.silence(); left > 0 {
++		w.timer = time.AfterFunc(left, w.check)
++		return
++	}
++	w.ask()
++}
++
++// ask sends one small request. Any byte at all proves that the path works.
++func (w *pathWatch) ask() {
++	w.asking, w.data = true, false
++	asked := time.Now()
++	answer, strikes := pathPatience()
++	go func() {
++		ctx, cancel := context.WithCancel(context.Background())
++		defer cancel()
++		others := time.AfterFunc(pathSuspicious.get(), func() {
++			if !w.heardSince(asked) {
++				askOthers(w)
++			}
++		})
++		answered := w.awaitAnswer(ctx, answer)
++		others.Stop()
++		w.mu.Lock()
++		w.asking = false
++		alive := answered || w.lastRead.After(asked)
++		var dead []*trackedConn
++		if alive {
++			setPathStrikes(0)
++			if w.waiting > 0 {
++				w.arm()
++			}
++		} else {
++			for c := range w.conns {
++				dead = append(dead, c)
++			}
++		}
++		w.mu.Unlock()
++		if len(dead) > 0 {
++			setPathStrikes(strikes + 1)
++			errors.LogInfo(context.Background(), "XHTTP connection is silently dead, moving to another one")
++			w.lost()
++			for _, c := range dead {
++				_ = c.Close()
++			}
++		}
++	}()
++}
++
++// awaitAnswer gives the server the full time from the last moment at which the
++// other end still confirmed new bytes of ours.
++func (w *pathWatch) awaitAnswer(ctx context.Context, patience time.Duration) bool {
++	answer := make(chan error, 1)
++	go func() { answer <- w.probe(ctx) }()
++	acked, deadline := w.acked(), time.Now().Add(patience)
++	tick := time.NewTicker(patience / 10)
++	defer tick.Stop()
++	for {
++		select {
++		case err := <-answer:
++			return err == nil
++		case now := <-tick.C:
++			if a := w.acked(); a != acked {
++				acked, deadline = a, now.Add(patience)
++			} else if now.After(deadline) {
++				return false
++			}
++		}
++	}
++}
++
++func (w *pathWatch) acked() (sum uint64) {
++	count := ackedBytes.Load().(ackCounter)
++	w.mu.Lock()
++	defer w.mu.Unlock()
++	for c := range w.conns {
++		sum += count(c.raw)
++	}
++	return sum
++}
++
++func (w *pathWatch) heardSince(t time.Time) bool {
++	w.mu.Lock()
++	defer w.mu.Unlock()
++	return w.lastRead.After(t)
++}
++
++// askOthers saves the streams of a dead path from trying the other connections
++// one after the other, because usually all of them died together.
++func askOthers(suspect *pathWatch) {
++	pathWatches.Range(func(key, server any) bool {
++		if w := key.(*pathWatch); w != suspect && server == suspect.server {
++			w.mu.Lock()
++			if !w.asking && time.Since(w.lastRead) >= pathSuspicious.get() {
++				w.ask()
++			}
++			w.mu.Unlock()
++		}
++		return true
++	})
++}
++
++// askServer is answered before the server creates any session.
++func (c *DefaultDialerClient) askServer(ctx context.Context) error {
++	req, err := http.NewRequestWithContext(ctx, http.MethodOptions, c.warmURL, nil)
++	if err != nil {
++		return err
++	}
++	req.Header.Set("Access-Control-Request-Method", http.MethodGet)
++	resp, err := c.client.Do(req)
++	if err != nil {
++		return err
++	}
++	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
++	return resp.Body.Close()
++}
++
++// trackedConn lets the pool notice an idle, reset, expired or silent connection.
++type trackedConn struct {
++	net.Conn
++	raw  net.Conn // the socket under TLS
++	live *atomic.Int32
++	path *pathWatch
++	once sync.Once
++}
++
++func (c *trackedConn) Read(b []byte) (int, error) {
++	n, err := c.Conn.Read(b)
++	if n > 0 {
++		c.path.read(n)
++	}
++	return n, err
++}
++
++func (c *trackedConn) Close() error {
++	c.once.Do(func() {
++		c.live.Add(-1)
++		c.path.remove(c)
++	})
++	return c.Conn.Close()
++}
+diff --git a/transport/internet/splithttp/g2ray_resume.go b/transport/internet/splithttp/g2ray_resume.go
+new file mode 100644
+index 0000000..020780c
+--- /dev/null
++++ b/transport/internet/splithttp/g2ray_resume.go
+@@ -0,0 +1,572 @@
++package splithttp
++
++import (
++	"context"
++	"io"
++	"net/http"
++	"strconv"
++	"sync"
++	"sync/atomic"
++	"time"
++
++	"github.com/xtls/xray-core/common/buf"
++	"github.com/xtls/xray-core/common/errors"
++	"github.com/xtls/xray-core/common/net"
++	"github.com/xtls/xray-core/transport/internet"
++)
++
++var (
++	// Leave a download well before the edge's 300 second limit.
++	downlinkRotateAge = tune(220 * time.Second)
++	// How long to look for a way back before the app is told.
++	downlinkResumeLimit = tune(45 * time.Second)
++	// The same for a connection that never got its first answer.
++	downlinkStartLimit = tune(8 * time.Second)
++	// Behind an upload on a slow line a request may need this long. A dead path
++	// is found much sooner.
++	downlinkOpenTimeout = tune(30 * time.Second)
++	downlinkRetryDelay  = tune(100 * time.Millisecond)
++
++	errDownlinkGone = errors.New("the server no longer has this XHTTP session")
++)
++
++const (
++	downlinkAckEvery   = 2 << 20
++	downlinkRetryLimit = time.Second // longest pause between two attempts
++)
++
++// outage is closed when the server answers again after a failure, so that every
++// connection returns together instead of sleeping through the recovery.
++var outage atomic.Pointer[chan struct{}]
++
++func serverAnswered() {
++	if outage.Load() != nil {
++		if over := outage.Swap(nil); over != nil {
++			close(*over)
++		}
++	}
++}
++
++// waitToRetry pauses for delay, or only for the shortest one once the server
++// has answered anybody. It returns the next delay.
++func waitToRetry(ctx context.Context, delay time.Duration, cause error) time.Duration {
++	if refusedByEdge(cause) { // answers to others say nothing about the request limit
++		select {
++		case <-ctx.Done():
++		case <-time.After(delay):
++		}
++		return min(2*delay, max(downlinkRetryLimit, delay))
++	}
++	over := outage.Load()
++	for over == nil {
++		fresh := make(chan struct{})
++		if over = &fresh; !outage.CompareAndSwap(nil, over) {
++			over = outage.Load()
++		}
++	}
++	shortest := min(delay, downlinkRetryDelay.get())
++	select {
++	case <-ctx.Done():
++	case <-time.After(shortest):
++		select {
++		case <-ctx.Done():
++		case <-*over:
++		case <-time.After(delay - shortest):
++		}
++	}
++	return min(2*delay, max(downlinkRetryLimit, shortest))
++}
++
++// downlinkCarrier is one opened GET and the bookkeeping of its connection.
++type downlinkCarrier struct {
++	body    io.ReadCloser
++	at      int64
++	release func()
++}
++
++func (c *downlinkCarrier) close() {
++	_ = c.body.Close()
++	if c.release != nil {
++		c.release()
++	}
++}
++
++// resumableServers holds the settings of servers that accepted the protocol, so
++// that a request which got no answer at all can be repeated.
++var resumableServers sync.Map
++
++// downlinkHooks reach the server on whichever pooled connection is healthy.
++type downlinkHooks struct {
++	open       func(ctx context.Context, from string) (*downlinkCarrier, error)
++	tell       func(ctx context.Context, header, value string) error
++	server     any
++	negotiated atomic.Bool
++	answered   chan struct{}
++	once       sync.Once
++}
++
++// settle ends the wait for the first answer.
++func (h *downlinkHooks) settle(accepted bool) {
++	h.once.Do(func() {
++		if accepted {
++			h.negotiated.Store(true)
++			resumableServers.Store(h.server, true)
++		}
++		close(h.answered)
++	})
++}
++
++func (h *downlinkHooks) known() bool {
++	if h == nil {
++		return false
++	}
++	_, ok := resumableServers.Load(h.server)
++	return ok
++}
++
++type handover struct {
++	carrier *downlinkCarrier
++	err     error
++}
++
++// resumableDownlinkReader is the client's end. It always drains the network, so
++// the edge is never blocked by an app that pauses; confirmations limit how much
++// the server may send ahead.
++type resumableDownlinkReader struct {
++	hooks  *downlinkHooks
++	ctx    context.Context
++	cancel context.CancelFunc
++
++	mu       sync.Mutex
++	ready    sync.Cond
++	blocks   [][]byte
++	head     int // consumed bytes of blocks[0]
++	received int64
++	consumed int64
++	acked    int64
++	acking   bool
++	err      error
++}
++
++func newResumableDownlinkReader(first *downlinkCarrier, hooks *downlinkHooks) *resumableDownlinkReader {
++	r := &resumableDownlinkReader{hooks: hooks}
++	r.ready.L = &r.mu
++	r.ctx, r.cancel = context.WithCancel(context.Background())
++	hooks.settle(true)
++	go r.run(first)
++	return r
++}
++
++func (r *resumableDownlinkReader) run(carrier *downlinkCarrier) {
++	if carrier == nil {
++		var err error
++		if carrier, err = r.reopen("", downlinkStartLimit.get(), errors.New("no answer")); err != nil {
++			r.finish(err)
++			return
++		}
++	}
++	for {
++		incoming := make(chan handover, 1)
++		rotate := time.AfterFunc(downlinkRotateAge.get()+untilBeat(downlinkHeartbeat.get()), func() {
++			c, err := r.open(downlinkNext)
++			incoming <- handover{c, err}
++		})
++		body := carrier.body
++		stopWatch := context.AfterFunc(r.ctx, func() { _ = body.Close() })
++		err := r.drain(body)
++		stopWatch()
++		carrier.close()
++		carrier = nil
++		if err == io.EOF {
++			r.finish(io.EOF)
++		}
++		if !rotate.Stop() {
++			// The server names the exact byte where the new download took over.
++			// It is only usable when the old one delivered everything before it.
++			if next := <-incoming; next.err == nil {
++				if err != io.EOF && r.ctx.Err() == nil && next.carrier.at == r.received {
++					carrier = next.carrier
++				} else {
++					next.carrier.close()
++				}
++			}
++		}
++		if err == io.EOF {
++			return
++		}
++		if carrier == nil {
++			if carrier, err = r.reopen(strconv.FormatInt(r.received, 10), downlinkResumeLimit.get(), err); err != nil {
++				r.finish(err)
++				return
++			}
++		}
++	}
++}
++
++func (r *resumableDownlinkReader) open(from string) (*downlinkCarrier, error) {
++	ctx, cancel := context.WithTimeout(r.ctx, downlinkOpenTimeout.get())
++	defer cancel()
++	return r.hooks.open(ctx, from)
++}
++
++// reopen continues at the first missing byte, on a new connection if necessary.
++func (r *resumableDownlinkReader) reopen(from string, limit time.Duration, cause error) (*downlinkCarrier, error) {
++	deadline := time.Now().Add(limit)
++	for delay := downlinkRetryDelay.get(); ; {
++		if r.ctx.Err() != nil {
++			return nil, io.ErrClosedPipe
++		}
++		carrier, err := r.open(from)
++		if err == nil {
++			if carrier.at == r.received {
++				return carrier, nil
++			}
++			carrier.close()
++			err = errDownlinkGone
++		}
++		if errors.Cause(err) == errDownlinkGone || time.Now().After(deadline) {
++			return nil, errors.New("XHTTP download could not be resumed after ", cause).Base(err)
++		}
++		delay = waitToRetry(r.ctx, delay, err)
++	}
++}
++
++func (r *resumableDownlinkReader) drain(body io.Reader) error {
++	var tail []byte
++	size := 4 << 10
++	for {
++		if cap(tail)-len(tail) < 1<<10 {
++			tail = make([]byte, 0, size)
++		}
++		n, err := body.Read(tail[len(tail):cap(tail)])
++		if n > 0 {
++			if n == cap(tail)-len(tail) {
++				size = min(2*size, maxDownlinkFrame)
++			}
++			fresh := tail[len(tail) : len(tail)+n]
++			tail = tail[:len(tail)+n]
++			r.mu.Lock()
++			r.blocks = append(r.blocks, fresh)
++			r.received += int64(n)
++			r.ready.Signal()
++			r.mu.Unlock()
++		}
++		if err != nil {
++			return err
++		}
++	}
++}
++
++func (r *resumableDownlinkReader) finish(err error) {
++	r.mu.Lock()
++	defer r.mu.Unlock()
++	if r.err == nil {
++		r.err = err
++	}
++	r.ready.Broadcast()
++}
++
++func (r *resumableDownlinkReader) Read(b []byte) (int, error) {
++	r.mu.Lock()
++	defer r.mu.Unlock()
++	for len(r.blocks) == 0 {
++		if r.err != nil {
++			return 0, r.err
++		}
++		r.ready.Wait()
++	}
++	n := 0
++	for n < len(b) && len(r.blocks) > 0 {
++		copied := copy(b[n:], r.blocks[0][r.head:])
++		n += copied
++		if r.head += copied; r.head == len(r.blocks[0]) {
++			r.blocks[0] = nil
++			r.blocks = r.blocks[1:]
++			r.head = 0
++		}
++	}
++	r.consumed += int64(n)
++	if !r.acking && r.consumed-r.acked >= downlinkAckEvery && r.err == nil {
++		r.acking = true
++		go r.confirm()
++	}
++	return n, nil
++}
++
++// confirm lets the server forget what the app already has.
++func (r *resumableDownlinkReader) confirm() {
++	for delay := downlinkRetryDelay.get(); ; {
++		r.mu.Lock()
++		offset := r.consumed
++		if r.err != nil || offset-r.acked < downlinkAckEvery {
++			r.acking = false
++			r.mu.Unlock()
++			return
++		}
++		r.mu.Unlock()
++		ctx, cancel := context.WithTimeout(r.ctx, downlinkOpenTimeout.get())
++		err := r.hooks.tell(ctx, downlinkAckHeader, strconv.FormatInt(offset, 10))
++		cancel()
++		if errors.Cause(err) == errDownlinkGone {
++			return // the download itself reports this to the app
++		}
++		if err == nil {
++			r.mu.Lock()
++			r.acked = offset
++			r.mu.Unlock()
++			delay = downlinkRetryDelay.get()
++			continue
++		}
++		delay = waitToRetry(r.ctx, delay, err)
++	}
++}
++
++func (r *resumableDownlinkReader) Close() error {
++	r.mu.Lock()
++	ended := r.err != nil
++	if !ended {
++		r.err = io.ErrClosedPipe
++	}
++	r.blocks, r.head = nil, 0
++	r.ready.Broadcast()
++	r.mu.Unlock()
++	r.cancel()
++	if !ended {
++		// Without this the server would keep the website connection for a while.
++		go func() {
++			delay := downlinkRetryDelay.get()
++			for attempt := 0; attempt < 10; attempt++ {
++				ctx, cancel := context.WithTimeout(context.Background(), downlinkOpenTimeout.get())
++				err := r.hooks.tell(ctx, downlinkCloseHeader, "1")
++				cancel()
++				if err == nil || errors.Cause(err) == errDownlinkGone {
++					return
++				}
++				delay = waitToRetry(context.Background(), delay, err)
++			}
++		}()
++	}
++	return nil
++}
++
++// openDownlink sends a GET that continues an existing download. ctx only limits
++// the wait for the answer.
++func (c *DefaultDialerClient) openDownlink(ctx context.Context, url, sessionId, from string) (*downlinkCarrier, error) {
++	requestCtx, cancelRequest := context.WithCancel(context.WithoutCancel(ctx))
++	stop := context.AfterFunc(ctx, cancelRequest)
++	header, value := downlinkFromHeader, from
++	if from == "" { // repeats the GET that opens the download
++		header, value = downlinkFramesHeader, downlinkFramesVersion
++	}
++	resp, err := c.askDownlink(requestCtx, http.MethodGet, url, sessionId, header, value)
++	if err == nil && !stop() {
++		_ = resp.Body.Close()
++		err = ctx.Err()
++	}
++	if err != nil {
++		cancelRequest()
++		return nil, err
++	}
++	at, err := strconv.ParseInt(resp.Header.Get(downlinkAtHeader), 10, 64)
++	if err != nil || !offersDownlinkFrames(resp.Header) {
++		_ = resp.Body.Close()
++		cancelRequest()
++		return nil, errDownlinkGone
++	}
++	return &downlinkCarrier{body: &framedDownlinkReader{ReadCloser: resp.Body}, at: at, release: cancelRequest}, nil
++}
++
++func (c *DefaultDialerClient) askDownlink(ctx context.Context, method, url, sessionId, header, value string) (*http.Response, error) {
++	req, err := http.NewRequestWithContext(ctx, method, url, nil)
++	if err != nil {
++		return nil, err
++	}
++	c.transportConfig.FillStreamRequest(req, sessionId, "")
++	req.Header.Set(header, value)
++	resp, err := c.path.do(c.client, req)
++	if err != nil {
++		if ctx.Err() == nil {
++			c.closed.Store(true)
++		}
++		return nil, err
++	}
++	if resp.StatusCode == http.StatusOK {
++		return resp, nil
++	}
++	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, maxDownlinkFrame))
++	_ = resp.Body.Close()
++	if resp.StatusCode == http.StatusGone {
++		return nil, errDownlinkGone
++	}
++	return nil, errors.New("XHTTP download request was not accepted").Base(statusError(resp.StatusCode))
++}
++
++// getUnlessRefused repeats a GET that the edge refused.
++func (c *DefaultDialerClient) getUnlessRefused(req *http.Request) (*http.Response, error) {
++	deadline := time.Now().Add(downlinkStartLimit.get())
++	for delay := downlinkRetryDelay.get(); ; {
++		resp, err := c.path.do(c.client, req)
++		if err != nil || !refusedByEdge(statusError(resp.StatusCode)) || time.Now().After(deadline) {
++			return resp, err
++		}
++		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, maxDownlinkFrame))
++		_ = resp.Body.Close()
++		delay = waitToRetry(req.Context(), delay, statusError(resp.StatusCode))
++	}
++}
++
++// newDownlinkHooks lets a download move between the connections of a pool.
++func newDownlinkHooks(ctx context.Context, dest net.Destination, settings *internet.MemoryStreamConfig, url, sessionId string) *downlinkHooks {
++	pick := func() (*DefaultDialerClient, *XmuxClient, error) {
++		client, shared := getHTTPClient(context.WithoutCancel(ctx), dest, settings)
++		direct, ok := client.(*DefaultDialerClient)
++		if !ok {
++			return nil, nil, errDownlinkGone
++		}
++		if shared != nil {
++			shared.LeftRequests.Add(-1)
++		}
++		return direct, shared, nil
++	}
++	method := settings.ProtocolSettings.(*Config).GetNormalizedUplinkHTTPMethod()
++	return &downlinkHooks{
++		server:   settings,
++		answered: make(chan struct{}),
++		open: func(ctx context.Context, from string) (*downlinkCarrier, error) {
++			client, shared, err := pick()
++			if err != nil {
++				return nil, err
++			}
++			if shared != nil {
++				shared.AddRunning()
++			}
++			carrier, err := client.openDownlink(ctx, url, sessionId, from)
++			if err != nil {
++				if from == "" && errors.Cause(err) == errDownlinkGone {
++					resumableServers.Delete(settings) // it was replaced by an older one
++				}
++				if shared != nil {
++					shared.DoneRunning()
++				}
++				return nil, err
++			}
++			cancelRequest := carrier.release
++			carrier.release = func() {
++				cancelRequest()
++				if shared != nil {
++					shared.DoneRunning()
++				}
++			}
++			return carrier, nil
++		},
++		tell: func(ctx context.Context, header, value string) error {
++			client, _, err := pick()
++			if err != nil {
++				return err
++			}
++			resp, err := client.askDownlink(ctx, method, url, sessionId, header, value)
++			if err == nil {
++				_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, maxDownlinkFrame))
++				_ = resp.Body.Close()
++			}
++			return err
++		},
++	}
++}
++
++type statusError int
++
++func (e statusError) Error() string { return "bad status code: " + strconv.Itoa(int(e)) }
++
++// refusedByEdge is true when GitHub's tunnel refused the request because of its
++// request limit. The server never saw it, so repeating it is always safe.
++func refusedByEdge(err error) bool {
++	status, ok := errors.Cause(err).(statusError)
++	return ok && status == http.StatusTooManyRequests
++}
++
++// unreachable is true when the edge answers for a server it cannot reach.
++func unreachable(status int) bool {
++	return status == http.StatusBadGateway || status == http.StatusServiceUnavailable || status == http.StatusGatewayTimeout
++}
++
++// canResendUpload is false when the server itself refused the packet.
++func canResendUpload(err error) bool {
++	if status, ok := err.(statusError); ok {
++		switch int(status) {
++		case http.StatusConflict, http.StatusGone, http.StatusRequestEntityTooLarge, http.StatusInternalServerError:
++			return false
++		}
++	}
++	return true
++}
++
++// uploadGate holds new packets back while earlier ones are being resent, so an
++// outage cannot pile up an unlimited number of them.
++type uploadGate struct {
++	mu      sync.Mutex
++	waiting int
++	open    chan struct{}
++}
++
++func (g *uploadGate) enter() {
++	g.mu.Lock()
++	defer g.mu.Unlock()
++	if g.waiting++; g.waiting == 1 {
++		g.open = make(chan struct{})
++	}
++}
++
++func (g *uploadGate) leave() {
++	g.mu.Lock()
++	defer g.mu.Unlock()
++	if g.waiting--; g.waiting == 0 {
++		close(g.open)
++	}
++}
++
++func (g *uploadGate) wait(ctx context.Context) {
++	g.mu.Lock()
++	open := g.open
++	g.mu.Unlock()
++	if open == nil {
++		return
++	}
++	select {
++	case <-open:
++	case <-ctx.Done():
++	}
++}
++
++// postReliably resends a packet after a cut or a refusal. The server ignores copies,
++// which is only known to be true once it has accepted the resumable protocol.
++func (h *downlinkHooks) postReliably(ctx context.Context, gate *uploadGate, payload []byte, client DialerClient,
++	next func() DialerClient, post func(DialerClient, buf.MultiBuffer) error) error {
++	err := post(client, buf.MultiBuffer{buf.FromBytes(payload)})
++	if err == nil || h == nil {
++		return err
++	}
++	gate.enter()
++	defer gate.leave()
++	deadline := time.Now().Add(downlinkResumeLimit.get())
++	for delay := downlinkRetryDelay.get(); err != nil; {
++		if !refusedByEdge(err) {
++			select { // whether the server recognizes copies is known after its first answer
++			case <-h.answered:
++			case <-ctx.Done():
++				return ctx.Err()
++			}
++			if !h.negotiated.Load() || !canResendUpload(err) {
++				return err
++			}
++		}
++		if time.Now().After(deadline) {
++			return err
++		}
++		if delay = waitToRetry(ctx, delay, err); ctx.Err() != nil {
++			return ctx.Err()
++		}
++		err = post(next(), buf.MultiBuffer{buf.FromBytes(payload)})
++	}
++	return nil
++}
+diff --git a/transport/internet/splithttp/g2ray_socket_linux.go b/transport/internet/splithttp/g2ray_socket_linux.go
+new file mode 100644
+index 0000000..ca27ff3
+--- /dev/null
++++ b/transport/internet/splithttp/g2ray_socket_linux.go
+@@ -0,0 +1,35 @@
++package splithttp
++
++import (
++	"syscall"
++
++	"github.com/xtls/xray-core/common/net"
++	"golang.org/x/sys/unix"
++)
++
++// maxUnsent is enough for any phone's uplink. More would only make the requests
++// of a page wait behind an upload that is already in the socket.
++const maxUnsent = 64 << 10
++
++func controlSocket(conn net.Conn, f func(fd int)) {
++	if socket, ok := conn.(syscall.Conn); ok {
++		if raw, err := socket.SyscallConn(); err == nil {
++			_ = raw.Control(func(fd uintptr) { f(int(fd)) })
++		}
++	}
++}
++
++func limitUnsent(conn net.Conn) {
++	controlSocket(conn, func(fd int) {
++		_ = unix.SetsockoptInt(fd, unix.IPPROTO_TCP, unix.TCP_NOTSENT_LOWAT, maxUnsent)
++	})
++}
++
++func socketAcked(conn net.Conn) (acked uint64) {
++	controlSocket(conn, func(fd int) {
++		if info, err := unix.GetsockoptTCPInfo(fd, unix.IPPROTO_TCP, unix.TCP_INFO); err == nil {
++			acked = info.Bytes_acked
++		}
++	})
++	return acked
++}
+diff --git a/transport/internet/splithttp/g2ray_socket_other.go b/transport/internet/splithttp/g2ray_socket_other.go
+new file mode 100644
+index 0000000..18f0544
+--- /dev/null
++++ b/transport/internet/splithttp/g2ray_socket_other.go
+@@ -0,0 +1,9 @@
++//go:build !linux
++
++package splithttp
++
++import "github.com/xtls/xray-core/common/net"
++
++func limitUnsent(net.Conn) {}
++
++func socketAcked(net.Conn) uint64 { return 0 }
+diff --git a/transport/internet/splithttp/g2ray_warm.go b/transport/internet/splithttp/g2ray_warm.go
+new file mode 100644
+index 0000000..b80496f
+--- /dev/null
++++ b/transport/internet/splithttp/g2ray_warm.go
+@@ -0,0 +1,172 @@
++package splithttp
++
++import (
++	"context"
++	"crypto/rand"
++	"math/big"
++	"time"
++
++	"github.com/xtls/xray-core/common/errors"
++)
++
++const (
++	warmTimeout   = 15 * time.Second
++	renewLeadTime = 60 * time.Second
++)
++
++// warmableConn is a shared connection that can finish its handshake early.
++type warmableConn interface {
++	IsReady() bool
++	Warm()
++}
++
++const (
++	// streamWeight is the traffic that counts like one more open stream.
++	streamWeight = 8 << 10
++	// bulkTraffic is what a video, a download or an upload exceeds.
++	bulkTraffic = 128 << 10
++)
++
++// Traffic returns the bytes that a new request would queue behind: uploads
++// without an answer and what was downloaded a moment ago.
++func (c *DefaultDialerClient) Traffic() int64 { return c.unanswered.Load() + c.path.downloaded() }
++
++// IsReady reports whether a request can start without a TCP and TLS handshake.
++func (c *DefaultDialerClient) IsReady() bool {
++	return c.httpVersion != "2" || c.liveConns.Load() > 0
++}
++
++// Warm opens the shared HTTP/2 connection before a real request needs it.
++func (c *DefaultDialerClient) Warm() {
++	if c.warmURL == "" || c.IsReady() || !c.warming.CompareAndSwap(false, true) {
++		return
++	}
++	go func() {
++		defer c.warming.Store(false)
++		ctx, cancel := context.WithTimeout(context.Background(), warmTimeout)
++		defer cancel()
++		if err := c.askServer(ctx); err != nil && !c.IsReady() {
++			c.closed.Store(true)
++		}
++	}()
++}
++
++// IsWarming reports whether Warm is still at work.
++func (c *DefaultDialerClient) IsWarming() bool { return c.warming.Load() }
++
++func (c *XmuxClient) isWarming() bool {
++	conn, ok := c.XmuxConn.(interface{ IsWarming() bool })
++	return ok && conn.IsWarming()
++}
++
++func (c *XmuxClient) traffic() int64 {
++	if conn, ok := c.XmuxConn.(interface{ Traffic() int64 }); ok {
++		return conn.Traffic()
++	}
++	return 0
++}
++
++func (c *XmuxClient) isReady() bool {
++	conn, ok := c.XmuxConn.(warmableConn)
++	return !ok || conn.IsReady()
++}
++
++// isExpiring leaves enough requests and time to replace a connection before
++// some page load has to wait for the replacement's TCP and TLS handshakes.
++func (c *XmuxClient) isExpiring(now time.Time) bool {
++	return c.LeftRequests.Load() <= c.renewBelow ||
++		(!c.UnreusableAt.IsZero() && now.After(c.UnreusableAt.Add(-renewLeadTime)))
++}
++
++// getWarmClient keeps the configured number of connections, but fills missing
++// or expiring slots in the background and sends work to one that is connected.
++// Transfers may occupy all of them, and a page would wait behind megabytes that
++// the edge has already queued. So a pool of several connections may double, to
++// have one without a transfer. These extra ones are not renewed when they end.
++// It returns nil when the ordinary selection should decide.
++func (m *XmuxManager) getWarmClient(ctx context.Context) *XmuxClient {
++	now := time.Now()
++	var ready, expiring []*XmuxClient
++	fresh := 0
++	for _, c := range m.xmuxClients {
++		if c.isExpiring(now) {
++			if c.isReady() {
++				expiring = append(expiring, c)
++			}
++			continue
++		}
++		fresh++
++		if c.isReady() {
++			ready = append(ready, c)
++		}
++	}
++	if len(ready)+len(expiring) == 0 {
++		// Nothing is connected yet, so another dial costs this caller no more
++		// than waiting, and one bad handshake cannot hold up everybody.
++		if fresh < int(m.connections) {
++			errors.LogDebug(ctx, "XMUX: creating xmuxClient because none is connected, xmuxClients = ", len(m.xmuxClients))
++			return m.newXmuxClient()
++		}
++		return nil
++	}
++	for ; fresh < int(m.connections); fresh++ {
++		m.newXmuxClient()
++	}
++	replaced := len(ready) >= int(m.connections)
++	spare := 0 // connections without a transfer, now or in a moment
++	kept := m.xmuxClients[:0]
++	for _, c := range m.xmuxClients {
++		drop := false
++		switch {
++		case c.isExpiring(now):
++			drop = replaced
++		case c.isReady():
++			if c.traffic() < bulkTraffic {
++				spare++
++			}
++		case fresh > int(m.connections) && !c.isWarming():
++			drop = true
++			fresh--
++		default:
++			c.XmuxConn.(warmableConn).Warm()
++			spare++
++		}
++		if drop {
++			c.NotUsed.Store(true)
++			c.maybeClose()
++		} else {
++			kept = append(kept, c)
++		}
++	}
++	clear(m.xmuxClients[len(kept):])
++	m.xmuxClients = kept
++	// One for this stream, which may become a transfer, and one for the next.
++	if spare < 2 && m.connections > 1 && fresh < 2*int(m.connections) {
++		m.newXmuxClient().XmuxConn.(warmableConn).Warm()
++	}
++	if len(ready) == 0 {
++		ready = expiring
++	}
++	var best *XmuxClient
++	var least int64
++	ties := int64(0)
++	for _, c := range ready {
++		if m.concurrency > 0 && c.Running.Load() >= m.concurrency {
++			continue
++		}
++		load := int64(c.Running.Load()) + c.traffic()/streamWeight
++		switch {
++		case best == nil || load < least:
++			best, least, ties = c, load, 1
++		case load == least:
++			ties++
++			if i, _ := rand.Int(rand.Reader, big.NewInt(ties)); i.Int64() == 0 {
++				best = c
++			}
++		}
++	}
++	if best != nil && best.leftUsage > 0 {
++		best.leftUsage--
++	}
++	return best
++}
+diff --git a/transport/internet/splithttp/hub.go b/transport/internet/splithttp/hub.go
+index d664c86..8c4fd9f 100644
+--- a/transport/internet/splithttp/hub.go
++++ b/transport/internet/splithttp/hub.go
+@@ -13,6 +13,7 @@ import (
+ 	"strconv"
+ 	"strings"
+ 	"sync"
++	"sync/atomic"
+ 	"time"
+ 
+ 	"github.com/apernet/quic-go"
+@@ -50,6 +51,7 @@ type httpSession struct {
+ 	// after the client connects, this becomes "done" and the session lives as
+ 	// long as the GET request.
+ 	isFullyConnected *done.Instance
++	downlink         atomic.Pointer[resumableDownlink]
+ }
+ 
+ func (h *requestHandler) upsertSession(sessionId string) *httpSession {
+@@ -177,6 +179,10 @@ func (h *requestHandler) ServeHTTP(writer http.ResponseWriter, request *http.Req
+ 	}
+ 	remoteAddr = http_proto.ApplyTrustedXForwardedFor(request.Header, trustedXFF, remoteAddr)
+ 
++	if h.serveDownlinkRequest(writer, request, sessionId) {
++		return
++	}
++
+ 	var currentSession *httpSession
+ 	if sessionId != "" {
+ 		currentSession = h.upsertSession(sessionId)
+@@ -346,6 +352,10 @@ func (h *requestHandler) ServeHTTP(writer http.ResponseWriter, request *http.Req
+ 
+ 		writer.WriteHeader(http.StatusOK)
+ 	} else if request.Method == "GET" || sessionId == "" { // stream-down, stream-one
++		if sessionId != "" && offersDownlinkFrames(request.Header) {
++			h.serveResumableDownload(writer, request, sessionId, currentSession, remoteAddr)
++			return
++		}
+ 		if sessionId != "" {
+ 			// after GET is done, the connection is finished. disable automatic
+ 			// session reaping, and handle it in defer
+@@ -560,7 +570,9 @@ func ListenXH(ctx context.Context, address net.Address, port net.Port, streamSet
+ 		protocols.SetUnencryptedHTTP2(true)
+ 		l.server = http.Server{
+ 			Handler:           handler,
+-			ReadHeaderTimeout: time.Second * 4,
++			// An edge keeps spare connections. Closing one that was never used
++			// can hit the request that arrives at the same moment.
++			ReadHeaderTimeout: 5 * time.Minute,
+ 			MaxHeaderBytes:    l.config.GetNormalizedServerMaxHeaderBytes(),
+ 			Protocols:         protocols,
+ 		}
+diff --git a/transport/internet/splithttp/mux.go b/transport/internet/splithttp/mux.go
+index 4897ace..6762fc3 100644
+--- a/transport/internet/splithttp/mux.go
++++ b/transport/internet/splithttp/mux.go
+@@ -23,6 +23,7 @@ type XmuxClient struct {
+ 	LeftRequests atomic.Int32
+ 	UnreusableAt time.Time
+ 	NotUsed      atomic.Bool
++	renewBelow   int32
+ }
+ 
+ func (c *XmuxClient) AddRunning() {
+@@ -70,6 +71,7 @@ func (m *XmuxManager) newXmuxClient() *XmuxClient {
+ 	xmuxClient.LeftRequests.Store(math.MaxInt32)
+ 	if x := m.xmuxConfig.GetNormalizedHMaxRequestTimes().rand(); x > 0 {
+ 		xmuxClient.LeftRequests.Store(x)
++		xmuxClient.renewBelow = x / 8
+ 	}
+ 	if x := m.xmuxConfig.GetNormalizedHMaxReusableSecs().rand(); x > 0 {
+ 		xmuxClient.UnreusableAt = time.Now().Add(time.Duration(x) * time.Second)
+@@ -103,7 +105,11 @@ func (m *XmuxManager) GetXmuxClient(ctx context.Context) *XmuxClient { // when l
+ 		return m.newXmuxClient()
+ 	}
+ 
+-	if m.connections > 0 && len(m.xmuxClients) < int(m.connections) {
++	if _, warmable := m.xmuxClients[0].XmuxConn.(warmableConn); warmable && m.connections > 0 {
++		if xmuxClient := m.getWarmClient(ctx); xmuxClient != nil {
++			return xmuxClient
++		}
++	} else if m.connections > 0 && len(m.xmuxClients) < int(m.connections) {
+ 		errors.LogDebug(ctx, "XMUX: creating xmuxClient because maxConnections was not hit, xmuxClients = ", len(m.xmuxClients))
+ 		return m.newXmuxClient()
+ 	}
+diff --git a/transport/internet/splithttp/upload_queue.go b/transport/internet/splithttp/upload_queue.go
+index 8f4a076..ae4df86 100644
+--- a/transport/internet/splithttp/upload_queue.go
++++ b/transport/internet/splithttp/upload_queue.go
+@@ -25,6 +25,8 @@ type uploadQueue struct {
+ 	nextSeq       uint64
+ 	maxPackets    int
+ 	closed        *done.Instance
++	accepted      acceptedPackets
++	waiting       atomic.Bool
+ }
+ 
+ func NewUploadQueue(maxPackets int) *uploadQueue {
+@@ -41,6 +43,9 @@ func (h *uploadQueue) Push(p Packet) error {
+ 	if h.reader.Load() != nil || (p.Reader != nil && !h.reader.CompareAndSwap(nil, p.Reader)) {
+ 		return errors.New("h.reader already exists")
+ 	}
++	if p.Reader == nil && !h.accepted.add(p.Seq) {
++		return nil // resent because the client never saw our answer
++	}
+ 	select {
+ 	case h.pushedPackets <- p: // no panic
+ 		if h.closed.Done() {

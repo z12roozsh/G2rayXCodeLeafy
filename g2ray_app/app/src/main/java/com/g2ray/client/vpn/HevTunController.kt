@@ -122,6 +122,9 @@ class HevTunController private constructor() {
                 appendLine("  port: $socksPort")
                 appendLine("  address: 127.0.0.1")
                 appendLine("  udp: 'udp'")
+                // Without this, HEV 2.17.1 lets the kernel hold its first handshake packet
+                // back (MSG_MORE), which adds 200 ms to every new connection.
+                appendLine("  pipeline: 'true'")
                 appendLine("misc:")
                 appendLine("  tcp-read-write-timeout: $TCP_READ_WRITE_TIMEOUT_MS")
                 appendLine("  udp-read-write-timeout: $UDP_READ_WRITE_TIMEOUT_MS")

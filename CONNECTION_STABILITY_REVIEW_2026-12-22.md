@@ -1,0 +1,152 @@
+# Connection stability and speed review
+
+Reviewed baseline: `544a5cc`. Date: 22 to 24 December 2026.
+
+Goal: fast page loads, video without stalls, and long connections that do not
+drop. Every claim below says how it was checked. "Local" means real core
+binaries on one PC with a simulated line or edge. "Live" means the running
+Codespace, which still used the older image during this review.
+
+## The main finding: every connection was cut after five minutes
+
+GitHub's edge ends each response 300 seconds after it began, however busy it is.
+Live, four XHTTP downloads at different speeds ended at 300.20 to 300.25 s, on
+the old and the new core. A WebSocket ended at about 312 s. The same downloads
+without the tunnel ran for 561 to 1,260 s. A response that carries no bytes ends
+after 100 s.
+
+One response used to be one app connection. So each large download, live stream,
+chat, call signalling and notification connection broke at least every five
+minutes, and apps had to reconnect.
+
+## Fixes
+
+1. **Resumable downloads (server and app core).** The server keeps the bytes that
+   the app has not confirmed, at most 8 MB per connection. The app moves to a new
+   response after at most 260 s, or continues at the exact byte after a cut.
+   Uploads that got no answer are sent again, and the server ignores copies. The
+   server waits five minutes for a phone without coverage. Both sides negotiate
+   this. An older app or server keeps the previous behaviour.
+2. **Silently dead connections (app core).** Some networks drop a connection
+   without closing it. Only the HTTP/2 health check noticed, after 35 s. With a
+   resumable server the app now probes after two quiet seconds and moves after
+   three more. A slow website or an idle connection does not trigger it. On a weak
+   signal the probe waits behind the upload, so the app also asks the kernel
+   whether the other end still confirms bytes (`TCP_INFO`). While it does, the
+   line is slow, not dead.
+3. **Websites closed about three seconds late.** Xray's `uplinkOnly` held each
+   close back on both sides. It is now 0 in the app and in every server profile.
+   Existing generated configs are migrated, custom values are kept.
+4. **Slow uploads with plain links.** Codespace links without an `extra` block used
+   1 MB POSTs. They now get the measured settings: 0.47 instead of 0.22 MB/s live.
+5. **Blocked QUIC waited for a timeout (Native mode).** It is now refused at once,
+   so YouTube and similar apps switch to TCP immediately.
+6. **New connections waited for a TLS handshake.** The app core keeps its three
+   shared connections warm and uses the least busy one.
+7. **Late reconnect after a Codespace start.** The app now continues as soon as the
+   port answers instead of sleeping through it.
+8. **Refused requests.** The edge's replies name a limit of 1,500 requests per
+   minute and port. Live samples show several independent counters, so requests
+   are spread over several gateways (inferred). Each still had over 1,440 left in
+   normal use. One refusal (429) used to break the app connection. The app now
+   repeats the request, also with an older server.
+9. **Pages waited behind downloads and uploads.** New app connections used to share
+   an edge connection with a running video or photo upload and queue behind it.
+   They now go to the edge connection with the least traffic. While transfers
+   occupy the three normal ones, the app opens more, six at most. A socket holds
+   at most 64 KB of unsent data.
+10. **Spare connections were closed after four seconds.** A proxy such as the edge
+   keeps unused connections ready. The server closed them, which could hit a request
+   arriving at the same moment. It now waits five minutes.
+11. **Failures at the start of a connection.** A new connection during a network gap
+   hung without an error. An upload packet that reached the server incomplete was
+   given up. Both are now repeated.
+12. **HEV mode added 200 ms to every new connection.** HEV 2.17.1 sends its first
+   handshake packet with `MSG_MORE` and then waits for the answer, so the kernel
+   holds the packet back for 200 ms. DNS lookups use the same handshake. The app
+   now lets HEV send the whole handshake at once. Native mode was not affected.
+13. **Diagnostics.** The server reports `outdated_build` when the running core lacks
+   the corrections of the checkout. The log is no longer flooded with one
+   `X-Forwarded-For` warning per request.
+14. **CI tested the old app core.** The Android workflow applies the core patches one
+   by one and did not know the new patch, so it would have passed without testing
+   it. It now applies the patch and runs its tests.
+
+## Results
+
+| Check | Before | After |
+| --- | --- | --- |
+| Local, edge limits of 300 s and 100 s, five kinds of connection for 700 s | all five lost | all five survived, all data in order |
+| Local, every connection cut after 8 s | all lost | all survived, pause 0.2 to 0.5 s |
+| Local, connections go silent without closing | hung about 35 s, then lost | all survived, pause 5 to 6 s, up to 9 s when it happens twice within 30 s |
+| Local, edge refuses 10% of all requests, short connections | 22 of 59 failed (original cores) | 0 of 3,858 failed |
+| Emulator kernel, 200 KB upload at 48 kbit/s | lost by the first version of item 2 | completed |
+| Emulator kernel, one upload at 1 Mbit/s: other small requests, 90th percentile and slowest | 4.75 and 6.17 s | 0.27 and 0.44 s |
+| Emulator kernel, three downloads at 8 Mbit/s: other small requests, 90th percentile | 10.1 s | 0.25 s |
+| Live, one 8 MB download at 3 MB/s: other small requests, median of two runs | 0.52 and 0.27 s on the same edge connection | 0.29 and 0.29 s on another one |
+| Emulator, HEV mode: new connection to first byte | 252 ms | 34 ms, the same as Native |
+| Local, website close seen by the app | 3.0 s | 0.01 s |
+| Local, 1,400 small and 280 replies of 6 MB | - | none damaged |
+| Local, 300 ms and 50/10 Mbit/s line: page of 30 files, one download, one upload | 0.41 s, 5.40 MB/s, 1.04 MB/s | 0.41 s, 5.39 MB/s, 1.04 MB/s |
+| App core tests with the race detector, repeated for five minutes under load | - | 819 passed, none failed |
+
+The simulated edge queues up to 4 MB for one download. The live comparison shows
+that GitHub's edge queues less, so expect smaller gains than in the 10 s case.
+There, requests within two seconds of the start of a download can still wait.
+
+The resumable protocol costs no speed on the simulated line. It cannot make the
+physical line faster.
+
+### Android, emulator with the real app
+
+The app ran on Android 16 against the new server, behind the simulated edge with
+the 300 s and 100 s limits.
+
+| Check | Result |
+| --- | --- |
+| Native: ticking, echo and nearly silent connections, 12 minutes | none lost, all data in order |
+| Native: one stream of 262 MB over 404 s, across the limit | checksum identical |
+| Native: one stream of 419 MB over 656 s, with Wi-Fi off, Wi-Fi on and 21 s of airplane mode | checksum identical |
+| Pause at a switch from Wi-Fi to mobile data | at most 2 s |
+| Pause for 21 s of airplane mode | 25 s, then everything continued |
+| HEV: 216 MB over 330 s with a Wi-Fi switch | checksum identical, pauses at most 2 s |
+| Chrome: Google and X with warm connections | first byte 0.30 and 0.29 s, first paint 0.44 and 0.72 s |
+| Chrome: adaptive video for 100 s with a Wi-Fi switch | 17 to 97 s always buffered ahead |
+
+The page times include a second tunnel, because the local test server itself used
+the PC's VPN. These runs used the build before items 8 to 11.
+
+The final app core and server core were then checked again, with a Wi-Fi switch and
+6 s of airplane mode in Native mode, and a Wi-Fi switch in HEV mode:
+
+| Check | Result |
+| --- | --- |
+| Native: 216 MB over 330 s, with Wi-Fi off and on and 6 s of airplane mode | checksum identical |
+| Native: pause at the Wi-Fi switch, and for 6 s of airplane mode | at most 2 s, and 10 s |
+| HEV: 216 MB over 330 s with Wi-Fi off and on | checksum identical, pauses at most 3 s |
+| Both: ticking, echo and nearly silent connections beside it, 350 s | none lost, all data in order |
+
+The HEV stream ran before item 12, which changes only the handshake. New
+connections and DNS lookups were checked in both modes after it.
+
+YouTube playback could not be tested. YouTube shows "Sign in to confirm you're not
+a bot" to signed-out visitors from this data-centre address. The emulator's video
+decoder also dropped frames, so it cannot judge smooth playback.
+
+## Limits
+
+- **Items 1 and 2 need both sides.** The Codespace must be rebuilt, because its core
+  is part of the image, and the phone needs the new app. Until then connections
+  keep dropping every five minutes.
+- **Not yet checked against GitHub's real edge.** The 300 s limit was measured there,
+  the fix was tested against a simulation of it. If the edge removed the new
+  headers, both sides would fall back to the old behaviour.
+- WebSocket links cannot resume. Prefer the XHTTP links.
+- An app that half-closes its upload and then waits gets no reply over XHTTP. This
+  is unchanged and also happens with the original cores.
+- An idle Codespace stops after its timeout. A start takes minutes unless a standby
+  is configured. Code cannot remove this.
+- Distance sets the delay. A Codespace in Europe would probably respond faster from
+  the measured network, but it changes the exit country.
+- GitHub can suspend accounts that use Codespaces as a proxy. Nothing here changes
+  or hides that use.
