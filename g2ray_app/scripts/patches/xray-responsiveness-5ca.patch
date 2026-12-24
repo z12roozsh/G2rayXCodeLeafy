@@ -38,7 +38,7 @@ index 8584616..b2a9856 100644
  		// if len(data) == 0 {
  		// 	return false
 diff --git a/transport/internet/splithttp/client.go b/transport/internet/splithttp/client.go
-index ec3128c..ab2c90a 100644
+index ec3128c..39e8fb3 100644
 --- a/transport/internet/splithttp/client.go
 +++ b/transport/internet/splithttp/client.go
 @@ -38,6 +38,11 @@ type DefaultDialerClient struct {
@@ -124,13 +124,12 @@ index ec3128c..ab2c90a 100644
  		if err != nil {
  			if !uploadOnly && requestCtx.Err() == nil {
  				c.closed.Store(true)
-@@ -101,6 +139,14 @@ func (c *DefaultDialerClient) OpenStream(ctx context.Context, url string, sessio
+@@ -101,6 +139,13 @@ func (c *DefaultDialerClient) OpenStream(ctx context.Context, url string, sessio
  			stream.CloseWithError(errors.New("XHTTP stream ended with status ", resp.StatusCode))
  			return
  		}
 +		if hooks != nil && offersDownlinkFrames(resp.Header) {
-+			first := &downlinkCarrier{body: &framedDownlinkReader{ReadCloser: resp.Body}}
-+			stream.Set(newResumableDownlinkReader(first, hooks))
++			stream.Set(newResumableDownlinkReader(c.carrierOf(resp.Body, 0, nil), hooks))
 +			return
 +		}
 +		if hooks != nil {
@@ -139,7 +138,7 @@ index ec3128c..ab2c90a 100644
  		stream.Set(resp.Body)
  	}()
  
-@@ -120,6 +166,9 @@ func (c *DefaultDialerClient) OpenStream(ctx context.Context, url string, sessio
+@@ -120,6 +165,9 @@ func (c *DefaultDialerClient) OpenStream(ctx context.Context, url string, sessio
  }
  
  func (c *DefaultDialerClient) PostPacket(ctx context.Context, url string, sessionId string, seqStr string, payload buf.MultiBuffer) error {
@@ -149,7 +148,7 @@ index ec3128c..ab2c90a 100644
  	method := c.transportConfig.GetNormalizedUplinkHTTPMethod()
  	req, err := http.NewRequestWithContext(ctx, method, url, nil)
  	if err != nil {
-@@ -133,7 +182,7 @@ func (c *DefaultDialerClient) PostPacket(ctx context.Context, url string, sessio
+@@ -133,7 +181,7 @@ func (c *DefaultDialerClient) PostPacket(ctx context.Context, url string, sessio
  	}
  
  	if c.httpVersion != "1.1" {
@@ -158,7 +157,7 @@ index ec3128c..ab2c90a 100644
  		if err != nil {
  			if ctx.Err() == nil {
  				c.closed.Store(true)
-@@ -145,7 +194,7 @@ func (c *DefaultDialerClient) PostPacket(ctx context.Context, url string, sessio
+@@ -145,7 +193,7 @@ func (c *DefaultDialerClient) PostPacket(ctx context.Context, url string, sessio
  		defer resp.Body.Close()
  
  		if resp.StatusCode != 200 {
@@ -862,6 +861,163 @@ index 0000000..904f6d7
 +	}
 +	return true
 +}
+diff --git a/transport/internet/splithttp/g2ray_frozen.go b/transport/internet/splithttp/g2ray_frozen.go
+new file mode 100644
+index 0000000..725bb17
+--- /dev/null
++++ b/transport/internet/splithttp/g2ray_frozen.go
+@@ -0,0 +1,151 @@
++package splithttp
++
++import (
++	"context"
++	"io"
++	"sync/atomic"
++	"time"
++
++	"github.com/xtls/xray-core/common/errors"
++)
++
++// The edge sometimes freezes one download while its connection and all other
++// streams go on, and ends it only after 100 seconds without a byte. Nothing on
++// the connection shows that, so a download that stops in the middle of a
++// transfer simply continues on a new request. When the website had just nothing
++// more to say, that costs one small request.
++var (
++	frozenQuiet = tune(3 * time.Second)
++	// The server's keep-alives are never further apart than one and a half beats.
++	frozenBeats = tune(65 * time.Second)
++)
++
++// Shorter answers come too often to be worth a question each.
++const frozenTransfer = 64 << 10
++
++var processStart = time.Now()
++
++// heardBody notes every byte, also the keep-alives that carry no payload.
++type heardBody struct {
++	io.ReadCloser
++	last atomic.Int64 // since processStart, so that a corrected clock does not matter
++}
++
++func (b *heardBody) note() { b.last.Store(int64(time.Since(processStart))) }
++func (b *heardBody) silence() time.Duration {
++	return time.Since(processStart) - time.Duration(b.last.Load())
++}
++
++func (b *heardBody) Read(p []byte) (int, error) {
++	n, err := b.ReadCloser.Read(p)
++	if n > 0 {
++		b.note()
++	}
++	return n, err
++}
++
++// carrierOf wraps the answer to a GET that carries a resumable download.
++func (c *DefaultDialerClient) carrierOf(body io.ReadCloser, at int64, release func()) *downlinkCarrier {
++	heard := &heardBody{ReadCloser: body}
++	heard.note()
++	return &downlinkCarrier{body: &framedDownlinkReader{ReadCloser: heard}, at: at, release: release, heard: heard, path: &c.path}
++}
++
++// frozenWatch follows one carrier. Its fields are guarded by the reader's mu.
++type frozenWatch struct {
++	carrier  *downlinkCarrier
++	moved    int // payload bytes since the last suspicion
++	since    time.Time
++	timer    *time.Timer
++	beats    *time.Timer
++	finished bool
++}
++
++// watchCarrier starts to follow a carrier until the returned function is called.
++func (r *resumableDownlinkReader) watchCarrier(c *downlinkCarrier) (stop func()) {
++	if c.heard == nil {
++		return func() {}
++	}
++	w := &frozenWatch{carrier: c, since: time.Now()}
++	r.mu.Lock()
++	defer r.mu.Unlock()
++	r.watch = w
++	w.beats = time.AfterFunc(frozenBeats.get(), func() { r.checkBeats(w, false) })
++	return func() {
++		r.mu.Lock()
++		defer r.mu.Unlock()
++		w.finished = true
++		w.beats.Stop()
++		if w.timer != nil {
++			w.timer.Stop()
++		}
++		if r.watch == w {
++			r.watch = nil
++		}
++	}
++}
++
++// progress is called with mu held after new payload. With n = 0 something else is
++// expected now: more payload after a confirmation, or the end after a handover.
++func (w *frozenWatch) progress(r *resumableDownlinkReader, n int) {
++	if w == nil || w.finished {
++		return
++	}
++	w.moved += n
++	w.since = time.Now()
++	if w.timer == nil && (w.moved >= frozenTransfer || n == 0) {
++		w.timer = time.AfterFunc(frozenQuiet.get(), func() { r.checkFrozen(w) })
++	}
++}
++
++// waitsForApp tells whether the server must stop until the app takes more.
++func (r *resumableDownlinkReader) waitsForApp() bool {
++	return r.received-r.acked >= downlinkWindow-maxDownlinkFrame
++}
++
++func (r *resumableDownlinkReader) checkFrozen(w *frozenWatch) {
++	r.mu.Lock()
++	defer r.mu.Unlock()
++	w.timer = nil
++	if w.finished || r.err != nil || r.waitsForApp() {
++		return // a confirmation starts the next watch
++	}
++	quiet := frozenQuiet.get()
++	left := quiet - time.Since(w.since)
++	if left <= 0 && !w.carrier.path.heardSince(w.since) {
++		left = quiet // the whole connection is silent, which pathWatch decides
++	}
++	if left > 0 {
++		w.timer = time.AfterFunc(left, func() { r.checkFrozen(w) })
++		return
++	}
++	w.moved = 0
++	r.moveOn(w)
++}
++
++// checkBeats asks twice: after a deep sleep the phone's timers run before the
++// bytes that arrived meanwhile are read.
++func (r *resumableDownlinkReader) checkBeats(w *frozenWatch, again bool) {
++	r.mu.Lock()
++	defer r.mu.Unlock()
++	if w.finished || r.err != nil {
++		return
++	}
++	left := frozenBeats.get() - w.carrier.heard.silence()
++	switch {
++	case left > 0:
++		w.beats = time.AfterFunc(left, func() { r.checkBeats(w, false) })
++	case !again:
++		w.beats = time.AfterFunc(frozenQuiet.get(), func() { r.checkBeats(w, true) })
++	default:
++		r.moveOn(w)
++	}
++}
++
++// moveOn ends the carrier, so that run continues at the first missing byte.
++func (r *resumableDownlinkReader) moveOn(w *frozenWatch) {
++	w.finished = true
++	errors.LogDebug(context.Background(), "XHTTP download went silent, continuing on a new request")
++	body := w.carrier.body
++	go func() { _ = body.Close() }()
++}
 diff --git a/transport/internet/splithttp/g2ray_path.go b/transport/internet/splithttp/g2ray_path.go
 new file mode 100644
 index 0000000..b2c887e
@@ -1188,10 +1344,10 @@ index 0000000..b2c887e
 +}
 diff --git a/transport/internet/splithttp/g2ray_resume.go b/transport/internet/splithttp/g2ray_resume.go
 new file mode 100644
-index 0000000..020780c
+index 0000000..1964f91
 --- /dev/null
 +++ b/transport/internet/splithttp/g2ray_resume.go
-@@ -0,0 +1,572 @@
+@@ -0,0 +1,587 @@
 +package splithttp
 +
 +import (
@@ -1276,6 +1432,8 @@ index 0000000..020780c
 +	body    io.ReadCloser
 +	at      int64
 +	release func()
++	heard   *heardBody
++	path    *pathWatch
 +}
 +
 +func (c *downlinkCarrier) close() {
@@ -1340,6 +1498,7 @@ index 0000000..020780c
 +	acked    int64
 +	acking   bool
 +	err      error
++	watch    *frozenWatch
 +}
 +
 +func newResumableDownlinkReader(first *downlinkCarrier, hooks *downlinkHooks) *resumableDownlinkReader {
@@ -1363,11 +1522,18 @@ index 0000000..020780c
 +		incoming := make(chan handover, 1)
 +		rotate := time.AfterFunc(downlinkRotateAge.get()+untilBeat(downlinkHeartbeat.get()), func() {
 +			c, err := r.open(downlinkNext)
++			if err == nil {
++				r.mu.Lock()
++				r.watch.progress(r, 0) // the old one ends now, unless it is frozen
++				r.mu.Unlock()
++			}
 +			incoming <- handover{c, err}
 +		})
 +		body := carrier.body
 +		stopWatch := context.AfterFunc(r.ctx, func() { _ = body.Close() })
++		stopFrozen := r.watchCarrier(carrier)
 +		err := r.drain(body)
++		stopFrozen()
 +		stopWatch()
 +		carrier.close()
 +		carrier = nil
@@ -1442,6 +1608,7 @@ index 0000000..020780c
 +			r.mu.Lock()
 +			r.blocks = append(r.blocks, fresh)
 +			r.received += int64(n)
++			r.watch.progress(r, n)
 +			r.ready.Signal()
 +			r.mu.Unlock()
 +		}
@@ -1506,7 +1673,11 @@ index 0000000..020780c
 +		}
 +		if err == nil {
 +			r.mu.Lock()
++			waited := r.waitsForApp()
 +			r.acked = offset
++			if waited {
++				r.watch.progress(r, 0)
++			}
 +			r.mu.Unlock()
 +			delay = downlinkRetryDelay.get()
 +			continue
@@ -1567,7 +1738,7 @@ index 0000000..020780c
 +		cancelRequest()
 +		return nil, errDownlinkGone
 +	}
-+	return &downlinkCarrier{body: &framedDownlinkReader{ReadCloser: resp.Body}, at: at, release: cancelRequest}, nil
++	return c.carrierOf(resp.Body, at, cancelRequest), nil
 +}
 +
 +func (c *DefaultDialerClient) askDownlink(ctx context.Context, method, url, sessionId, header, value string) (*http.Response, error) {

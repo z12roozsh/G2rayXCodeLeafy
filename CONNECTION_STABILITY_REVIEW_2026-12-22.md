@@ -71,6 +71,14 @@ minutes, and apps had to reconnect.
 14. **CI tested the old app core.** The Android workflow applies the core patches one
    by one and did not know the new patch, so it would have passed without testing
    it. It now applies the patch and runs its tests.
+15. **Single frozen downloads.** Found on the real edge on 24 December: one download
+   stopped in the middle for 99 seconds while its connection and the other streams
+   went on. The server had more data and had received the confirmations. The edge
+   then cut the stream and it continued, but the app had waited 9 seconds after its
+   buffer ran out, and 21 seconds in an earlier run. A download that stops for three
+   seconds in the middle of a transfer now continues on a new request. A quiet
+   connection without any keep-alive for 65 seconds does the same. This changes only
+   the app core.
 
 ## Results
 
@@ -96,6 +104,28 @@ There, requests within two seconds of the start of a download can still wait.
 
 The resumable protocol costs no speed on the simulated line. It cannot make the
 physical line faster.
+
+### GitHub's real edge, 24 December
+
+A new Codespace with this version in the UK, and the app core on a PC behind an
+Iranian mobile line, without any other tunnel:
+
+| Check, 660 s across the 300 s limit | Result |
+| --- | --- |
+| WebSocket echo, one numbered message a second | survived, all in order, longest pause 3.3 s |
+| Nearly silent IMAP connection, one message in 95 s | survived |
+| Live event stream | survived, longest pause 1.4 s |
+| Download of 105 MB over 600 s | checksum identical, one pause of 21 s, see item 15 |
+
+| Median of six page requests | UK Codespace | US East Codespace |
+| --- | --- | --- |
+| Google home page, whole | 0.86 s | 1.27 s |
+| X home page, whole | 0.79 s | 1.16 s |
+| YouTube home page, whole | 1.38 s | 2.17 s |
+| Instagram home page, whole | 1.23 s | 1.75 s |
+
+The US Codespace still ran the older server, so not all of the difference is
+distance. A stopped Codespace served again 35 s after the start request, without a visit.
 
 ### Android, emulator with the real app
 
@@ -138,15 +168,15 @@ decoder also dropped frames, so it cannot judge smooth playback.
 - **Items 1 and 2 need both sides.** The Codespace must be rebuilt, because its core
   is part of the image, and the phone needs the new app. Until then connections
   keep dropping every five minutes.
-- **Not yet checked against GitHub's real edge.** The 300 s limit was measured there,
-  the fix was tested against a simulation of it. If the edge removed the new
-  headers, both sides would fall back to the old behaviour.
+- **Item 15 was not seen working live.** Its cause is inside GitHub's edge and it did
+  not happen again in 16 streams for 200 s inside a Codespace and 4 streams for
+  270 s on the mobile line. The recovery is proven by tests with a simulated freeze.
 - WebSocket links cannot resume. Prefer the XHTTP links.
 - An app that half-closes its upload and then waits gets no reply over XHTTP. This
   is unchanged and also happens with the original cores.
 - An idle Codespace stops after its timeout. A start takes minutes unless a standby
   is configured. Code cannot remove this.
-- Distance sets the delay. A Codespace in Europe would probably respond faster from
-  the measured network, but it changes the exit country.
+- Distance sets the delay. The UK Codespace is clearly faster from the measured
+  network, but it changes the exit country.
 - GitHub can suspend accounts that use Codespaces as a proxy. Nothing here changes
   or hides that use.

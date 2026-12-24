@@ -289,6 +289,9 @@ The bundled core carries six changes for browsing and app responsiveness:
   after three more without any reply it continues elsewhere. While the kernel
   reports that the other end still confirms data, the line is only slow and the
   connection stays. The HTTP/2 health check alone needs 35 seconds.
+- GitHub's edge can also freeze a single download while its connection goes on. A
+  download that stops for three seconds in the middle of a transfer continues on a
+  new request. That costs one small request when the website had just finished.
 - GitHub's edge limits requests (1,500 per minute and port on each gateway) and
   answers 429 above that. Such a request never reached the server, so the app
   repeats it after a short pause, with any server, instead of dropping the
