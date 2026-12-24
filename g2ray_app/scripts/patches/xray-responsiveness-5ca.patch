@@ -344,10 +344,10 @@ index 0e52a42..92615fb 100644
  						errors.LogInfoInner(ctx, err, "failed to send upload")
 diff --git a/transport/internet/splithttp/g2ray_frames.go b/transport/internet/splithttp/g2ray_frames.go
 new file mode 100644
-index 0000000..904f6d7
+index 0000000..73345ad
 --- /dev/null
 +++ b/transport/internet/splithttp/g2ray_frames.go
-@@ -0,0 +1,513 @@
+@@ -0,0 +1,517 @@
 +package splithttp
 +
 +import (
@@ -739,10 +739,14 @@ index 0000000..904f6d7
 +	}
 +}
 +
++// writeDownlinkHeader answers a GET. GitHub's edge keeps an answer back until its
++// first byte of content, so without the empty frame a quiet download would look
++// unanswered until the next heartbeat.
 +func writeDownlinkHeader(w http.ResponseWriter, at int64) {
 +	w.Header().Set(downlinkFramesHeader, downlinkFramesVersion)
 +	w.Header().Set(downlinkAtHeader, strconv.FormatInt(at, 10))
 +	w.WriteHeader(http.StatusOK)
++	_, _ = w.Write(make([]byte, 4))
 +	w.(http.Flusher).Flush()
 +}
 +
@@ -1344,10 +1348,10 @@ index 0000000..b2c887e
 +}
 diff --git a/transport/internet/splithttp/g2ray_resume.go b/transport/internet/splithttp/g2ray_resume.go
 new file mode 100644
-index 0000000..1964f91
+index 0000000..295ebf9
 --- /dev/null
 +++ b/transport/internet/splithttp/g2ray_resume.go
-@@ -0,0 +1,587 @@
+@@ -0,0 +1,589 @@
 +package splithttp
 +
 +import (
@@ -1372,9 +1376,11 @@ index 0000000..1964f91
 +	downlinkResumeLimit = tune(45 * time.Second)
 +	// The same for a connection that never got its first answer.
 +	downlinkStartLimit = tune(8 * time.Second)
-+	// Behind an upload on a slow line a request may need this long. A dead path
-+	// is found much sooner.
-+	downlinkOpenTimeout = tune(30 * time.Second)
++	// A server without the empty first frame answers a quiet download only with
++	// its next heartbeat, see writeDownlinkHeader. A dead path is found much sooner.
++	downlinkOpenTimeout = tune(65 * time.Second)
++	// Behind an upload on a slow line a confirmation may need this long.
++	downlinkTellTimeout = tune(30 * time.Second)
 +	downlinkRetryDelay  = tune(100 * time.Millisecond)
 +
 +	errDownlinkGone = errors.New("the server no longer has this XHTTP session")
@@ -1665,7 +1671,7 @@ index 0000000..1964f91
 +			return
 +		}
 +		r.mu.Unlock()
-+		ctx, cancel := context.WithTimeout(r.ctx, downlinkOpenTimeout.get())
++		ctx, cancel := context.WithTimeout(r.ctx, downlinkTellTimeout.get())
 +		err := r.hooks.tell(ctx, downlinkAckHeader, strconv.FormatInt(offset, 10))
 +		cancel()
 +		if errors.Cause(err) == errDownlinkGone {
@@ -1701,7 +1707,7 @@ index 0000000..1964f91
 +		go func() {
 +			delay := downlinkRetryDelay.get()
 +			for attempt := 0; attempt < 10; attempt++ {
-+				ctx, cancel := context.WithTimeout(context.Background(), downlinkOpenTimeout.get())
++				ctx, cancel := context.WithTimeout(context.Background(), downlinkTellTimeout.get())
 +				err := r.hooks.tell(ctx, downlinkCloseHeader, "1")
 +				cancel()
 +				if err == nil || errors.Cause(err) == errDownlinkGone {

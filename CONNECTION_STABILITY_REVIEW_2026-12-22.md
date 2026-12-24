@@ -5,7 +5,8 @@ Reviewed baseline: `544a5cc`. Date: 22 to 24 December 2026.
 Goal: fast page loads, video without stalls, and long connections that do not
 drop. Every claim below says how it was checked. "Local" means real core
 binaries on one PC with a simulated line or edge. "Live" means the running
-Codespace, which still used the older image during this review.
+Codespace with the older image. The two sections dated 24 December used a new
+Codespace with this version.
 
 ## The main finding: every connection was cut after five minutes
 
@@ -79,6 +80,14 @@ minutes, and apps had to reconnect.
    seconds in the middle of a transfer now continues on a new request. A quiet
    connection without any keep-alive for 65 seconds does the same. This changes only
    the app core.
+16. **Silent connections ended after five minutes.** Found on the phone on 24 December,
+   and a mistake in item 1. GitHub's edge keeps an answer back until its first byte of
+   content. When the app moved a connection on which nobody spoke, the new request
+   looked unanswered, and about 80 s later the connection ended. Four of four idle
+   Gmail connections ended after 324 to 326 s, while they stay open for more than 500 s
+   without the VPN. The server now sends an empty frame with every answer. The app
+   waits for a keep-alive, so it also survives with a server without that frame. The
+   simulated edge now holds answers back too; without the fix its new test fails.
 
 ## Results
 
@@ -127,6 +136,44 @@ Iranian mobile line, without any other tunnel:
 The US Codespace still ran the older server, so not all of the difference is
 distance. A stopped Codespace served again 35 s after the start request, without a visit.
 
+### A real phone on mobile data, 24 December
+
+Samsung Galaxy A52s 5G, Android 14, Iranian LTE line, UK Codespace with this
+version.
+
+| Engine, alternating blocks of 8 requests | Delay of the line | Google page | Page / delay |
+| --- | --- | --- | --- |
+| HEV, 5 blocks | 248 ms | 1189 ms | 5.05 |
+| Auto, which uses Native, 3 blocks | 249 ms | 1200 ms | 5.01 |
+
+Each request used a new connection and a new name lookup. Both engines are equally
+fast. The delay of the line moved between 173 and 256 ms within ten minutes and
+decides the page time. A tiny request takes 2.7 times the delay; the lookup, TLS
+and the request itself already need about three round trips, so the tunnel adds
+almost nothing.
+
+A first comparison of the old app, the new app in HEV mode and Auto, one after
+the other, looked like 25 to 35 % less time for Auto. It did not repeat in
+alternating order, so it was the line. Whether the new app loads single pages
+faster than the old one on this phone is therefore not shown.
+
+Auto has one advantage that does not depend on the line: blocked QUIC is refused
+after 2 ms. With HEV, in both versions, there was no answer within 4 s.
+
+The new app then ran these checks in Auto mode:
+
+| Check | Result |
+| --- | --- |
+| WebSocket echo for 400 s, one message a second, beside YouTube, Instagram and X | 399 messages in order, longest gap 1.8 s |
+| Download at 60 kB/s for 400 s | no pause |
+| Forced deep sleep for 28 s, then the app removed from the recent apps | the VPN stayed, longest gap 1.3 s |
+| YouTube app, cold start | played after about 6 s, then 42 s without a stall |
+| YouTube app, cold start at minute 5 | played after less than 6 s |
+| Instagram and X apps, six scrolls each | loaded, no error messages |
+| One download of 12 MB, one upload of 3 MB | 8.3 and 3.9 Mbit/s |
+
+The speed of the line without the VPN was not measured.
+
 ### Android, emulator with the real app
 
 The app ran on Android 16 against the new server, behind the simulated edge with
@@ -159,7 +206,7 @@ The final app core and server core were then checked again, with a Wi-Fi switch 
 The HEV stream ran before item 12, which changes only the handshake. New
 connections and DNS lookups were checked in both modes after it.
 
-YouTube playback could not be tested. YouTube shows "Sign in to confirm you're not
+YouTube playback could not be tested on the emulator. YouTube shows "Sign in to confirm you're not
 a bot" to signed-out visitors from this data-centre address. The emulator's video
 decoder also dropped frames, so it cannot judge smooth playback.
 
@@ -171,11 +218,13 @@ decoder also dropped frames, so it cannot judge smooth playback.
 - **Item 15 was not seen working live.** Its cause is inside GitHub's edge and it did
   not happen again in 16 streams for 200 s inside a Codespace and 4 streams for
   270 s on the mobile line. The recovery is proven by tests with a simulated freeze.
+- **Item 16 needs the new image or the new app.** Either one is enough.
 - WebSocket links cannot resume. Prefer the XHTTP links.
 - An app that half-closes its upload and then waits gets no reply over XHTTP. This
   is unchanged and also happens with the original cores.
-- An idle Codespace stops after its timeout. A start takes minutes unless a standby
-  is configured. Code cannot remove this.
+- An idle Codespace stops after its timeout, and traffic through the VPN does not
+  count as activity. The measured start took 35 s. The app can only start it with a
+  GitHub token or a Worker. Code cannot remove this.
 - Distance sets the delay. The UK Codespace is clearly faster from the measured
   network, but it changes the exit country.
 - GitHub can suspend accounts that use Codespaces as a proxy. Nothing here changes

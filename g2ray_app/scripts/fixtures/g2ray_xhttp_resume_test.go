@@ -39,6 +39,7 @@ type g2rayHostileEdge struct {
 	badGate  atomic.Bool                          // answers 502, as if the server were restarting
 	halved   atomic.Int32                         // uploads still to be cut on their way to the server
 	older    atomic.Bool                          // hides the resumable protocol from the server
+	mute     atomic.Bool                          // removes the empty first frame, like a server without it
 	refused  atomic.Int32
 	cuts     atomic.Int32
 	mu       sync.Mutex
@@ -91,7 +92,52 @@ func (e *g2rayHostileEdge) cutAll() {
 	}
 }
 
+// g2rayHeldAnswer keeps an answer back until its first byte of content or its
+// end, as GitHub's edge does.
+type g2rayHeldAnswer struct {
+	http.ResponseWriter
+	code int // not passed on yet
+	mute int // bytes still to be removed
+}
+
+func (h *g2rayHeldAnswer) WriteHeader(code int) { h.code = code }
+
+func (h *g2rayHeldAnswer) release() {
+	if h.code != 0 {
+		h.ResponseWriter.WriteHeader(h.code)
+		h.code = 0
+	}
+}
+
+func (h *g2rayHeldAnswer) Write(b []byte) (int, error) {
+	cut := min(h.mute, len(b))
+	h.mute -= cut
+	if len(b) > cut {
+		h.release()
+		if n, err := h.ResponseWriter.Write(b[cut:]); err != nil {
+			return cut + n, err
+		}
+	}
+	return len(b), nil
+}
+
+func (h *g2rayHeldAnswer) Flush() {
+	if h.code == 0 {
+		h.ResponseWriter.(http.Flusher).Flush()
+	}
+}
+
 func (e *g2rayHostileEdge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	held := &g2rayHeldAnswer{ResponseWriter: w}
+	if e.mute.Load() && r.Method == http.MethodGet && !e.older.Load() {
+		held.mute = 4
+	}
+	w = held
+	defer func() {
+		if r.Context().Err() == nil {
+			held.release()
+		}
+	}()
 	if e.down.Load() {
 		panic(http.ErrAbortHandler)
 	}
@@ -372,6 +418,53 @@ func TestG2RayXHTTPMovesBeforeTheEdgeLimit(t *testing.T) {
 		t.Fatalf("the end arrived as %d bytes and %v", len(rest), err)
 	}
 	_ = client.Close()
+}
+
+// The edge answers a GET only with its first byte of content. A connection on
+// which nobody speaks must still survive every move and every cut.
+func TestG2RayXHTTPSilentDownloadSurvivesHeldAnswers(t *testing.T) {
+	for name, mute := range map[string]bool{"server": false, "server without the empty first frame": true} {
+		t.Run(name, func(t *testing.T) {
+			setG2RayDuration(t, downlinkRotateAge, 100*time.Millisecond)
+			setG2RayDuration(t, downlinkHeartbeat, 300*time.Millisecond)
+			setG2RayDuration(t, downlinkResumeLimit, 100*time.Millisecond)
+			origin, conns := startG2RayXHTTPServer(t)
+			edge := startG2RayHostileEdge(t, origin)
+			gets := countG2RayGets(edge)
+			client, server := edge.connect(t, conns)
+			edge.mute.Store(mute)
+			for i := 0; i < 3; i++ {
+				moved := gets.Load() + 2
+				for deadline := time.Now().Add(20 * time.Second); gets.Load() < moved; time.Sleep(5 * time.Millisecond) {
+					if time.Now().After(deadline) {
+						t.Fatal("a silent download stopped moving")
+					}
+				}
+				exchangeG2Ray(t, client, server, []byte("a late message"), []byte("an answer"), 0)
+				edge.cutAll()
+			}
+			_ = client.Close()
+			waitG2RayClosed(t, server, 5*time.Second)
+		})
+	}
+}
+
+type g2rayGetCounter struct {
+	http.RoundTripper
+	gets atomic.Int32
+}
+
+func (c *g2rayGetCounter) RoundTrip(r *http.Request) (*http.Response, error) {
+	if r.Method == http.MethodGet {
+		c.gets.Add(1)
+	}
+	return c.RoundTripper.RoundTrip(r)
+}
+
+func countG2RayGets(e *g2rayHostileEdge) *atomic.Int32 {
+	c := &g2rayGetCounter{RoundTripper: e.proxy.Transport}
+	e.proxy.Transport = c
+	return &c.gets
 }
 
 func TestG2RayXHTTPOutageAndRestart(t *testing.T) {
