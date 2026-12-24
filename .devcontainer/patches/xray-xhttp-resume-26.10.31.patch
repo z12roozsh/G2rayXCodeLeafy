@@ -1,9 +1,9 @@
 diff --git a/transport/internet/splithttp/g2ray_frames.go b/transport/internet/splithttp/g2ray_frames.go
 new file mode 100644
-index 0000000..904f6d7
+index 0000000..73345ad
 --- /dev/null
 +++ b/transport/internet/splithttp/g2ray_frames.go
-@@ -0,0 +1,513 @@
+@@ -0,0 +1,517 @@
 +package splithttp
 +
 +import (
@@ -395,10 +395,14 @@ index 0000000..904f6d7
 +	}
 +}
 +
++// writeDownlinkHeader answers a GET. GitHub's edge keeps an answer back until its
++// first byte of content, so without the empty frame a quiet download would look
++// unanswered until the next heartbeat.
 +func writeDownlinkHeader(w http.ResponseWriter, at int64) {
 +	w.Header().Set(downlinkFramesHeader, downlinkFramesVersion)
 +	w.Header().Set(downlinkAtHeader, strconv.FormatInt(at, 10))
 +	w.WriteHeader(http.StatusOK)
++	_, _ = w.Write(make([]byte, 4))
 +	w.(http.Flusher).Flush()
 +}
 +
