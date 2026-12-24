@@ -174,6 +174,18 @@ The new app then ran these checks in Auto mode:
 
 The speed of the line without the VPN was not measured.
 
+These checks missed the silent connections of item 16. A separate test keeps four
+Gmail connections open without a single message:
+
+| App and server | Result |
+| --- | --- |
+| Both before item 16 | all four ended after 324 to 326 s |
+| Old app, new server | all four open for 660 s, then answered within 175 ms |
+| New app, new server | all four open for 660 s, then answered within 252 ms |
+
+With both fixed, whole pages of Google, YouTube, Instagram and X loaded in 0.6 to
+0.9 s (middle of six requests each). YouTube played again without a stall.
+
 ### Android, emulator with the real app
 
 The app ran on Android 16 against the new server, behind the simulated edge with
