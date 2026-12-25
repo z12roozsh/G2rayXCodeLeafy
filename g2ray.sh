@@ -195,7 +195,7 @@ PORT_FORWARDING_DOMAIN="${PORT_FORWARDING_DOMAIN#http://}"
 PORT_FORWARDING_DOMAIN="${PORT_FORWARDING_DOMAIN%%/*}"
 PORT_FORWARDING_DOMAIN="${PORT_FORWARDING_DOMAIN#.}"
 [[ "$PORT_FORWARDING_DOMAIN" =~ ^[A-Za-z0-9.-]+$ && "$PORT_FORWARDING_DOMAIN" == *.* ]] || PORT_FORWARDING_DOMAIN="app.github.dev"
-DEFAULT_FALLBACK_IPS="${G2RAY_DEFAULT_FALLBACK_IPS:-20.69.79.91 20.85.77.48 20.120.56.11 20.125.70.28 20.90.66.7 20.103.221.187 20.207.70.99}"
+DEFAULT_FALLBACK_IPS="${G2RAY_DEFAULT_FALLBACK_IPS:-20.69.79.91 20.85.77.48 20.120.56.11 20.125.70.28 20.90.66.7 20.103.221.187 48.209.130.140 20.207.70.99}"
 MAX_FALLBACK_LINKS="${G2RAY_MAX_FALLBACK_LINKS:-30}"
 WS_MAX_FALLBACK_LINKS="${G2RAY_WS_MAX_FALLBACK_LINKS:-3}"
 ROUTE_MONITOR_MAX_CANDIDATES="${G2RAY_ROUTE_MONITOR_MAX_CANDIDATES:-40}"
@@ -6351,6 +6351,10 @@ runtime_tuning_diagnostics() {
             state=outdated_build
             break
         done
+        # A correction that the checkout dropped again also makes the image outdated.
+        [[ "$(cat "$XRAY_BUILD_INFO" 2>/dev/null | grep -c '\.patch\.sha256=')" == \
+            "$(find "$BASE_DIR/.devcontainer/patches" -maxdepth 1 -name '*.patch' 2>/dev/null | wc -l | tr -d ' ')" ]] ||
+            state=outdated_build
     fi
     printf 'Xray binary: installed=%s image_pin=%s state=%s\n' "$installed" "$expected" "$state"
     if [[ "$state" == different || "$state" == outdated_build ]]; then
@@ -7463,11 +7467,17 @@ show_server_exit_location() {
         (if .city != null then "  IPinfo city estimate: " + .city else empty end),
         (if .org != null then "  ISP/host: " + .org else empty end)' <<< "$report"
     printf '  US country check: %s\n' "$(jq -r '.status' <<< "$report")"
+    if [[ "$(jq -r '.status' <<< "$report")" == non_us_observed ]]; then
+        printf '  This Codespace does not exit in the USA, and its region cannot be changed.\n'
+        printf '  Create a new one in the USA: gh codespace create -R OWNER/REPO -l EastUs (or WestUs2),\n'
+        printf '  or set the region at https://github.com/settings/codespaces first.\n'
+    fi
     if [[ "$(jq -r '.multiple_exit_ips' <<< "$report")" == true ]]; then
         printf '  Different destinations observed different exit IPs; this is not by itself a phone-IP leak.\n'
     fi
     printf '  Country labels are database observations, not a guarantee for every website.\n'
     printf '  Compare these with a browser IP check through your active VPN.\n'
+    [[ "${1:-}" != --strict || "$(jq -r '.status' <<< "$report")" == us_observed ]]
 }
 
 run_config_sync() {
@@ -7596,8 +7606,8 @@ fi
 if [[ "${1:-}" == "--exit-location" ]]; then
     case "${2:-}" in
         --json) server_exit_location_json ;;
-        '') show_server_exit_location ;;
-        *) printf 'Usage: bash ./g2ray.sh --exit-location [--json]\n' >&2; exit 2 ;;
+        '' | --strict) show_server_exit_location "${2:-}" ;;
+        *) printf 'Usage: bash ./g2ray.sh --exit-location [--json | --strict]\n' >&2; exit 2 ;;
     esac
     exit $?
 fi

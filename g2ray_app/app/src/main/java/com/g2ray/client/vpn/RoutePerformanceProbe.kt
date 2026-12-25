@@ -40,6 +40,12 @@ internal fun StoredG2RayProfile.hasRecentFailedDownload(
         RouteMeasurementContext.matches(lastThroughputNetworkKey, networkKey)
 }
 
+internal fun StoredG2RayProfile.hasProvenDownload(nowMs: Long, networkKey: String?, maxAgeMs: Long): Boolean {
+    val testedAt = lastThroughputTestedAt ?: return false
+    return lastDownloadBps?.let { it > 0L } == true && nowMs - testedAt in 0..maxAgeMs &&
+        RouteMeasurementContext.matches(lastThroughputNetworkKey, networkKey)
+}
+
 fun interface RoutePerformanceProbe {
     suspend fun probe(socksPort: Int): RoutePerformanceSummary
 }

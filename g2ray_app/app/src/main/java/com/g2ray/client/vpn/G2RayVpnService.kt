@@ -348,6 +348,9 @@ class G2RayVpnService : VpnService() {
         // stall promptly without probing healthy playback every chunk boundary.
         private const val ACTIVE_STALL_NO_RX_THRESHOLD_MS = 10_000L
         private const val ACTIVE_UPLOAD_GRACE_LIMIT_MS = 30_000L
+        // Bytes per second. On a weak signal even a busy upload is slow.
+        private const val ACTIVE_UPLOAD_MIN_BPS = 1_024L
+        private const val PROVEN_DOWNLOAD_MAX_AGE_MS = 6 * 60 * 60 * 1000L
         // Confirm an active-stall failure before tearing down the live tunnel,
         // but keep local socket/core failures immediate.
         private const val ACTIVE_STALL_CONFIRM_DELAY_MS = 2_000L
@@ -996,7 +999,7 @@ class G2RayVpnService : VpnService() {
             // HEV may receive only acknowledgements until the POST is complete.
             // Raw packet activity can briefly defer a probe, never prove health.
             if (engine == ActiveVpnEngine.Hev && speed.rxBps > 0L &&
-                speed.txBps >= ACTIVE_STALL_MIN_TX_BYTES && unansweredMs < ACTIVE_UPLOAD_GRACE_LIMIT_MS
+                speed.txBps >= ACTIVE_UPLOAD_MIN_BPS && unansweredMs < ACTIVE_UPLOAD_GRACE_LIMIT_MS
             ) return false
             return shouldProbeSuspectedActiveStall(
                 engine,
@@ -2522,7 +2525,12 @@ class G2RayVpnService : VpnService() {
             .filter { (stored, parsed) ->
                 stored.rawUri != selected.rawUri && VlessUriParser.transportTemplateKey(parsed) == template
             }
-            .sortedWith(compareBy(order) { it.first })
+            // Prefer a backup whose download worked here; a fast small reply proves less.
+            .sortedWith(
+                compareByDescending<Pair<StoredG2RayProfile, G2RayProfile>> { (stored, _) ->
+                    stored.hasProvenDownload(nowMs, networkKey, PROVEN_DOWNLOAD_MAX_AGE_MS)
+                }.thenBy(order) { it.first }
+            )
             .toList()
         return selectLiveRouteProfiles(
             selected,

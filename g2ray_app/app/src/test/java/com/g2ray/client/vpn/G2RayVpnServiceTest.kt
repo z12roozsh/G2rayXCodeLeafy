@@ -1276,6 +1276,18 @@ class G2RayVpnServiceTest {
     }
 
     @Test
+    fun slowUploadOnAWeakSignalGetsTheSameGraceAsAFastOne() {
+        val engine = ActiveVpnEngine.Hev
+        val sent = TrafficSpeed(rxTcpPayloadBytes = 0L, rxBps = 60L, txBps = 12_000L, totalTxBytes = 240_000L,
+            totalRxBytes = 1_200L, rxPackets = 20L, txPackets = 180L)
+        val start = G2RayVpnService.trafficWindow(engine, null, TrafficSpeed(rxTcpPayloadBytes = 0L), 0L)
+        val window = requireNotNull(G2RayVpnService.trafficWindow(engine, start, sent, 1_000L))
+        assertFalse(G2RayVpnService.shouldProbeTrafficWindow(engine, window, sent, 21_000L, 60_000L))
+        assertTrue(G2RayVpnService.shouldProbeTrafficWindow(engine, window, sent, 31_000L, 60_000L))
+        assertTrue(G2RayVpnService.shouldProbeTrafficWindow(engine, window, sent.copy(txBps = 100L), 21_000L, 60_000L))
+    }
+
+    @Test
     fun unavailableSamplesAndCounterResetsDiscardPreHandoffStallEvidence() {
         for (engine in listOf(ActiveVpnEngine.Hev, ActiveVpnEngine.XrayNative)) {
             val initial = TrafficSpeed(rxTcpPayloadBytes = 0L)

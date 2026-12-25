@@ -522,7 +522,7 @@ test_generated_links_include_domain_and_ip_variants() {
         || fail 'script does not allow manually supplied fallback IPs'
     grep_fixed 'DEFAULT_FALLBACK_IPS=' "$SCRIPT" \
         || fail 'script does not provide built-in fallback IPs for DNS-blocked networks'
-    for ip in 20.69.79.91 20.85.77.48 20.120.56.11 20.125.70.28 20.90.66.7 20.103.221.187 20.207.70.99; do
+    for ip in 20.69.79.91 20.85.77.48 20.120.56.11 20.125.70.28 20.90.66.7 20.103.221.187 48.209.130.140 20.207.70.99; do
         grep_fixed "$ip" "$SCRIPT" \
             || fail "script does not include observed Codespaces fallback IP $ip"
     done

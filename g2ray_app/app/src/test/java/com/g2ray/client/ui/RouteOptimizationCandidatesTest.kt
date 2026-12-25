@@ -122,6 +122,40 @@ class RouteOptimizationCandidatesTest {
         )?.id)
     }
 
+    // Measured on 25 December: server in the USA, phone line in Iran. "1" and "2" are
+    // American edges, "3" and "4" European ones. Small requests take equally long.
+    private val overseas = listOf(measured("1", 960), measured("2", 990), measured("3", 1050), measured("4", 1060))
+    private val distances = mapOf("20.85.77.1:443" to 188L, "20.85.77.2:443" to 185L,
+        "20.85.77.3:443" to 104L, "20.85.77.4:443" to 118L)
+
+    @Test
+    fun theNearestEdgeIsConfirmedAndItsDownloadIsTested() {
+        val quick = overseas.map { it.second to it.third }
+        val confirmed = G2RayViewModel.optimizationConfirmationCandidates(overseas[0].second, quick, distances)
+        assertEquals(listOf("1", "2", "3", "4"), confirmed.map { it.address.substringAfterLast('.') })
+        assertTrue(confirmed.size <= 5)
+        assertEquals(listOf("1", "3", "2", "4"),
+            G2RayViewModel.transferTestOrder(overseas, "1", distances).map { it.first.id })
+        assertEquals(listOf("3", "1", "2", "4"),
+            G2RayViewModel.transferTestOrder(overseas, null, distances).map { it.first.id })
+        assertEquals(listOf("4", "1", "2", "3"),
+            G2RayViewModel.transferTestOrder(overseas, "4", emptyMap()).map { it.first.id })
+    }
+
+    @Test
+    fun aNearEdgeReplacesADistantOneThatLosesDownloadsOrWasOnlyLucky() {
+        fun choice(selected: String, samples: Map<String, RoutePerformanceSummary>) = G2RayViewModel.automaticRouteChoice(
+            overseas, selected, Transport.XHTTP, samples, 10_000, "cell", distances
+        )?.id
+        val near = RoutePerformanceSummary(true, 1_200_000, 300_000)
+        val lucky = RoutePerformanceSummary(true, 700_000, 300_000)
+        val failed = RoutePerformanceSummary(false, error = "Timed out")
+        assertEquals("3", choice("1", mapOf("1" to failed, "2" to failed, "3" to near)))
+        assertEquals("3", choice("1", mapOf("1" to lucky, "2" to failed, "3" to near)))
+        assertEquals("3", choice("3", mapOf("1" to lucky, "2" to lucky, "3" to near)))
+        assertEquals("1", choice("1", mapOf("1" to near, "3" to failed)))
+    }
+
     @Test
     fun largeDiscoverySharesBudgetBetweenWsAndXhttp() {
         val existing = listOf(profile("xhttp"), profile("ws"))

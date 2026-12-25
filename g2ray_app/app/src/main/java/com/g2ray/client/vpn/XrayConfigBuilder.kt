@@ -118,9 +118,10 @@ object XrayConfigBuilder {
             tunFd?.takeIf { it >= 0 }?.let {
                 put("xray.tun.fd", it.toString())
                 // Answer blocked QUIC at once so apps switch to TCP without waiting
-                // for a timeout. Rules that may route UDP 443 elsewhere come first.
+                // for a timeout. Only a rule that asks for UDP 443 comes first; for all
+                // others the same website follows over TCP and meets the same rule.
                 // Always written: this process environment outlives one session.
-                put("xray.tun.reject.quic", if (sniffForRouting) "0" else "1")
+                put("xray.tun.reject.quic", if (customRules.any { it.requestsQuic() }) "0" else "1")
             }
             // The pinned core applies its config environment before loading rules.
             assetDirectory?.let { put("xray.location.asset", it) }

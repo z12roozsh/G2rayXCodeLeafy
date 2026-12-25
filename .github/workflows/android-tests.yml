@@ -95,6 +95,7 @@ jobs:
           for name in frames warm resume silence stalled; do
             cp "g2ray_app/scripts/fixtures/g2ray_xhttp_${name}_test.go" "$tmp/Xray-core/transport/internet/splithttp/"
           done
+          cp g2ray_app/scripts/fixtures/g2ray_route_choice_test.go "$tmp/Xray-core/app/router/"
           cp g2ray_app/scripts/fixtures/g2ray_tun_quic_test.go "$tmp/Xray-core/proxy/tun/g2ray_tun_quic_test.go"
           (cd "$tmp/Xray-core" && go test -race ./common/retry ./proxy/vless/outbound -count=1 -timeout=90s)
           # Separate processes: some fixtures replace the global dialer, which a
@@ -102,7 +103,8 @@ jobs:
           for round in 1 2 3; do
             (cd "$tmp/Xray-core" && go test -race ./transport/internet/splithttp -run '^TestG2RayX' -count=1 -timeout=180s)
           done
-          (cd "$tmp/Xray-core" && go test ./proxy/tun -count=1 -timeout=60s)
+          (cd "$tmp/Xray-core" && go test -race ./app/router -run '^TestG2RayRouteChoice' -count=1 -timeout=60s)
+          (cd "$tmp/Xray-core" && go test -race ./proxy/tun -count=1 -timeout=60s)
           (cd "$tmp/Xray-core" && go test -race ./transport/internet/websocket -run '^TestG2RayWS(RealFrame|ReadPreserves|HandshakeDeadline|Blackholed|EarlierParent|FailedTLS)' -count=1 -timeout=90s)
           # Xray's separate TLS-server certificate reload has a known race;
           # keep the real local WSS success control, without claiming it is race-clean.

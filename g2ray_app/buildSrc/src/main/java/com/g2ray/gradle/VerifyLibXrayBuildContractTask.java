@@ -135,12 +135,17 @@ public abstract class VerifyLibXrayBuildContractTask extends DefaultTask {
             "The native build must apply and attest the responsiveness patch.");
         require(script.contains("g2ray_xhttp_frames_test.go") && script.contains("g2ray_xhttp_warm_test.go") &&
                 script.contains("g2ray_xhttp_resume_test.go") && script.contains("g2ray_xhttp_silence_test.go") &&
+                script.contains("g2ray_xhttp_stalled_test.go") &&
+                script.contains("g2ray_route_choice_test.go") && script.contains("go test ./app/router") &&
                 script.contains("g2ray_tun_quic_test.go") && script.contains("go test ./proxy/tun"),
-            "The native build must test resumable downloads, silent connections, the warm pool and QUIC rejection.");
+            "The native build must test resumable downloads, silent connections, stalled downloads, the warm pool, " +
+                "the route choice and QUIC rejection.");
         require(patch.contains("X-G2ray-Frames") && patch.contains("resumableDownlinkReader") &&
                 patch.contains("pathWatch") && patch.contains("getWarmClient") &&
+                patch.contains("slowerThanLeast") &&
                 patch.contains("xray.tun.reject.quic"),
-            "The responsiveness patch is missing resumable downloads, silent path checks, the warm pool or QUIC rejection.");
+            "The responsiveness patch is missing resumable downloads, silent path checks, the warm pool, " +
+                "the route choice or QUIC rejection.");
     }
 
     static void verifyXhttpLifecycleContract(String script, String patch) {

@@ -5802,6 +5802,9 @@ test_runtime_diagnostics_report_deployed_versions_and_policy() {
         [[ "$output" == *'state=outdated_build'* && "$output" == *'Image drift:'* ]] || fail "a missing correction in the same core version was hidden"
         printf 'xray.test.patch.sha256=%s\n' "$(printf 'correction' | sha256sum | cut -d' ' -f1)" > "$XRAY_BUILD_INFO"
         [[ "$(runtime_tuning_diagnostics)" == *'state=matches'* ]] || fail "a fully patched core was flagged outdated"
+        printf 'xray.old.patch.sha256=%064d\n' 0 >> "$XRAY_BUILD_INFO"
+        [[ "$(runtime_tuning_diagnostics)" == *'state=outdated_build'* ]] || fail "a core with a dropped correction was hidden"
+        sed -i '$d' "$XRAY_BUILD_INFO"
         timeout() { return 1; }
         [[ "$(runtime_tuning_diagnostics)" == *'installed=unknown'* ]] || fail "missing core output was treated as a known version"
         printf 'not-json' > "$CONFIG_FILE"

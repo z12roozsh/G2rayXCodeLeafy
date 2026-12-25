@@ -542,3 +542,29 @@ func TestG2RayXHTTPPausedAppNeverBlocksTheEdge(t *testing.T) {
 	_ = client.Close()
 	waitG2RayClosed(t, server, 2*time.Second)
 }
+
+// The website ends the connection while the next carrier is still being opened.
+func TestG2RayXHTTPFinishedDownloadStopsItsHandover(t *testing.T) {
+	setG2RayDuration(t, downlinkRotateAge, time.Millisecond)
+	setG2RayDuration(t, downlinkHeartbeat, time.Millisecond)
+	asked, stopped := make(chan struct{}), make(chan struct{})
+	hooks := &downlinkHooks{answered: make(chan struct{}), server: new(int), open: func(ctx context.Context, from string) (*downlinkCarrier, error) {
+		close(asked)
+		<-ctx.Done()
+		close(stopped)
+		return nil, ctx.Err()
+	}}
+	body, website := io.Pipe()
+	r := newResumableDownlinkReader(&downlinkCarrier{body: body}, hooks)
+	<-asked
+	_, _ = website.Write([]byte("last words"))
+	_ = website.Close()
+	if got, err := io.ReadAll(r); err != nil || string(got) != "last words" {
+		t.Fatalf("got %q, %v", got, err)
+	}
+	select {
+	case <-stopped:
+	case <-time.After(2 * time.Second):
+		t.Fatal("the request for the next carrier was left behind")
+	}
+}

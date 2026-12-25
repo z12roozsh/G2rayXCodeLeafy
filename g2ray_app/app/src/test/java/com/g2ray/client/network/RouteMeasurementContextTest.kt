@@ -269,6 +269,12 @@ class RouteMeasurementContextTest {
     }
 
     @Test
+    fun optimizerConfirmsTheNearestDiscoveryAlthoughItsPingIsSlower() = runBlocking {
+        exerciseOptimization(listOf(70L, 80L, 90L), expectSecondary = true, addDiscovery = true,
+            distances = mapOf("20.85.77.49:443" to 100L))
+    }
+
+    @Test
     fun optimizerDiscardsConfirmationAcrossNetworkChangesWithoutMutatingProfiles() = runBlocking {
         exerciseOptimization(listOf(70L, 80L, 90L), expectSecondary = false, changeNetwork = true)
     }
@@ -278,7 +284,8 @@ class RouteMeasurementContextTest {
         expectSecondary: Boolean,
         currentSamples: List<Long?> = listOf(160L, 160L, 160L),
         addDiscovery: Boolean = false,
-        changeNetwork: Boolean = false
+        changeNetwork: Boolean = false,
+        distances: Map<String, Long> = emptyMap()
     ) {
         defaultNetwork = physical(100)
         val repository = AccountRepository(InMemorySecureStore())
@@ -330,7 +337,10 @@ class RouteMeasurementContextTest {
         val store = ViewModelStore()
         try {
             val manager = XrayCoreManager(bridge)
-            val viewModel = G2RayViewModel(application, { manager }, VpnEnginePreferences(InMemorySecureStore()))
+            val viewModel = G2RayViewModel(application, { manager }, VpnEnginePreferences(InMemorySecureStore())) {
+                assertTrue(it.map { profile -> profile.address }.containsAll(imported.map { route -> route.address }))
+                distances
+            }
             store.put("fixture", viewModel)
             G2RayViewModel::class.java.getDeclaredField("routeCandidateDiscovery\$delegate")
                 .apply { isAccessible = true }.set(viewModel, lazyOf(RouteCandidateDiscovery(client) {
@@ -352,8 +362,10 @@ class RouteMeasurementContextTest {
             val after = repository.profiles.value
             assertEquals(before.map { it.id }, after.take(before.size).map { it.id })
             if (addDiscovery) {
-                assertEquals(listOf(2), discoveryBatches)
-                assertEquals(listOf("20.85.77.48"), after.drop(before.size).map { it.address })
+                val near = distances.isNotEmpty()
+                assertEquals(if (near) listOf(2, 3, 4, 5) else listOf(2), discoveryBatches)
+                assertEquals(if (near) setOf("20.85.77.48", "20.85.77.49") else setOf("20.85.77.48"),
+                    after.drop(before.size).map { it.address }.toSet())
             } else assertEquals(before.size, after.size)
             if (changeNetwork) {
                 assertEquals(3, bridge.batchCalls)

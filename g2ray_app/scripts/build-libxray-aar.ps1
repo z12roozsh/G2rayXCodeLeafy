@@ -22,6 +22,7 @@ $XrayXhttpWarmTests = Join-Path $PSScriptRoot "fixtures\g2ray_xhttp_warm_test.go
 $XrayXhttpResumeTests = Join-Path $PSScriptRoot "fixtures\g2ray_xhttp_resume_test.go"
 $XrayXhttpSilenceTests = Join-Path $PSScriptRoot "fixtures\g2ray_xhttp_silence_test.go"
 $XrayXhttpStalledTests = Join-Path $PSScriptRoot "fixtures\g2ray_xhttp_stalled_test.go"
+$XrayRouteChoiceTests = Join-Path $PSScriptRoot "fixtures\g2ray_route_choice_test.go"
 $XrayTunQuicTests = Join-Path $PSScriptRoot "fixtures\g2ray_tun_quic_test.go"
 $XrayXhttpDialTests = Join-Path $PSScriptRoot "fixtures\g2ray_xhttp_dial_regression_test.go"
 $XrayXhttpRequestTests = Join-Path $PSScriptRoot "fixtures\g2ray_xhttp_request_lifecycle_test.go"
@@ -226,6 +227,7 @@ Copy-Item -LiteralPath $XrayXhttpWarmTests -Destination (Join-Path $xrayCoreDir 
 Copy-Item -LiteralPath $XrayXhttpResumeTests -Destination (Join-Path $xrayCoreDir "transport\internet\splithttp\g2ray_xhttp_resume_test.go")
 Copy-Item -LiteralPath $XrayXhttpSilenceTests -Destination (Join-Path $xrayCoreDir "transport\internet\splithttp\g2ray_xhttp_silence_test.go")
 Copy-Item -LiteralPath $XrayXhttpStalledTests -Destination (Join-Path $xrayCoreDir "transport\internet\splithttp\g2ray_xhttp_stalled_test.go")
+Copy-Item -LiteralPath $XrayRouteChoiceTests -Destination (Join-Path $xrayCoreDir "app\router\g2ray_route_choice_test.go")
 Copy-Item -LiteralPath $XrayTunQuicTests -Destination (Join-Path $xrayCoreDir "proxy\tun\g2ray_tun_quic_test.go")
 Copy-Item -LiteralPath $XrayVlessXhttpTests -Destination (Join-Path $xrayCoreDir "proxy\vless\outbound\g2ray_vless_xhttp_cancel_test.go")
 Copy-Item -LiteralPath $XrayWebSocketTests -Destination (Join-Path $xrayCoreDir "transport\internet\websocket\g2ray_ws_regression_test.go")
@@ -235,6 +237,8 @@ Push-Location $xrayCoreDir
 try {
     go test ./transport/internet/splithttp -run '^TestG2RayX' -count=1 -timeout=180s
     if ($LASTEXITCODE -ne 0) { throw "The patched XHTTP byte-integrity, concurrency or close-error fixtures failed." }
+    go test ./app/router -run '^TestG2RayRouteChoice' -count=1 -timeout=60s
+    if ($LASTEXITCODE -ne 0) { throw "The patched route choice fixture failed." }
     go test ./proxy/tun -count=1 -timeout=60s
     if ($LASTEXITCODE -ne 0) { throw "The patched TUN QUIC rejection fixtures failed." }
     go test ./transport/internet/websocket -run '^TestG2RayWS' -count=1 -timeout=90s

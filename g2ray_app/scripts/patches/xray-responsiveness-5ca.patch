@@ -1,3 +1,108 @@
+diff --git a/app/router/strategy_leastping.go b/app/router/strategy_leastping.go
+index ada3492..75a988d 100644
+--- a/app/router/strategy_leastping.go
++++ b/app/router/strategy_leastping.go
+@@ -2,6 +2,7 @@ package router
+ 
+ import (
+ 	"context"
++	"sync"
+ 
+ 	"github.com/xtls/xray-core/app/observatory"
+ 	"github.com/xtls/xray-core/common"
+@@ -13,6 +14,10 @@ import (
+ type LeastPingStrategy struct {
+ 	ctx         context.Context
+ 	observatory extension.Observatory
++
++	mu       sync.Mutex
++	slow     int   // probes in a row that found the first outbound slow
++	lastSlow int64 // LastTryTime of the latest of them
+ }
+ 
+ func (l *LeastPingStrategy) GetPrincipleTarget(strings []string) []string {
+@@ -27,6 +32,14 @@ func (l *LeastPingStrategy) InjectContext(ctx context.Context) {
+ 	}))
+ }
+ 
++// A small request takes about equally long through every edge of the tunnel, but
++// a distant edge can lose so many packets that downloads stop. So the first
++// outbound, which the app selected, carries new connections while it works.
++const (
++	slowerThanLeast = 200 // milliseconds, on top of half the shortest delay
++	slowProbes      = 2   // in a row, so that one lost packet changes nothing
++)
++
+ func (l *LeastPingStrategy) PickOutbound(strings []string) string {
+ 	if l.observatory == nil {
+ 		errors.LogError(l.ctx, "observer is nil")
+@@ -37,24 +50,56 @@ func (l *LeastPingStrategy) PickOutbound(strings []string) string {
+ 		errors.LogInfoInner(l.ctx, err, "cannot get observer report")
+ 		return ""
+ 	}
++	result, ok := observeReport.(*observatory.ObservationResult)
++	if !ok || len(strings) == 0 {
++		// No way to understand observeReport
++		return ""
++	}
+ 	outboundsList := outboundList(strings)
+-	if result, ok := observeReport.(*observatory.ObservationResult); ok {
+-		status := result.Status
+-		leastPing := int64(99999999)
+-		selectedOutboundName := ""
+-		for _, v := range status {
+-			if outboundsList.contains(v.OutboundTag) && v.Alive && v.Delay < leastPing {
+-				selectedOutboundName = v.OutboundTag
++	status := make(map[string]*observatory.OutboundStatus, len(strings))
++	leastPing := int64(99999999)
++	for _, v := range result.Status {
++		if outboundsList.contains(v.OutboundTag) {
++			status[v.OutboundTag] = v
++			if v.Alive && v.Delay < leastPing {
+ 				leastPing = v.Delay
+ 			}
+ 		}
+-		return selectedOutboundName
+ 	}
+-
+-	// No way to understand observeReport
++	first := status[strings[0]]
++	if first == nil {
++		return strings[0] // its first probe is still running
++	}
++	slow := func(v *observatory.OutboundStatus) bool {
++		return v.Delay > leastPing+leastPing/2+slowerThanLeast
++	}
++	if first.Alive && !l.keepsSlow(first, slow(first)) {
++		return strings[0]
++	}
++	for _, tag := range strings[1:] {
++		if v := status[tag]; v != nil && v.Alive && !slow(v) {
++			return tag
++		}
++	}
++	if first.Alive {
++		return strings[0]
++	}
+ 	return ""
+ }
+ 
++// keepsSlow tells whether the first outbound was too slow in several probes.
++func (l *LeastPingStrategy) keepsSlow(first *observatory.OutboundStatus, slow bool) bool {
++	l.mu.Lock()
++	defer l.mu.Unlock()
++	if !slow {
++		l.slow = 0
++	} else if l.slow == 0 || first.LastTryTime != l.lastSlow {
++		l.slow++
++		l.lastSlow = first.LastTryTime
++	}
++	return l.slow >= slowProbes
++}
++
+ type outboundList []string
+ 
+ func (o outboundList) contains(name string) bool {
 diff --git a/common/platform/platform.go b/common/platform/platform.go
 index b60b8bd..0dbd44b 100644
 --- a/common/platform/platform.go
@@ -1024,10 +1129,10 @@ index 0000000..725bb17
 +}
 diff --git a/transport/internet/splithttp/g2ray_path.go b/transport/internet/splithttp/g2ray_path.go
 new file mode 100644
-index 0000000..b2c887e
+index 0000000..fd4e7a9
 --- /dev/null
 +++ b/transport/internet/splithttp/g2ray_path.go
-@@ -0,0 +1,318 @@
+@@ -0,0 +1,319 @@
 +package splithttp
 +
 +import (
@@ -1267,8 +1372,9 @@ index 0000000..b2c887e
 +		case err := <-answer:
 +			return err == nil
 +		case now := <-tick.C:
-+			if a := w.acked(); a != acked {
-+				acked, deadline = a, now.Add(patience)
++			before := acked
++			if acked = w.acked(); acked > before { // less when one socket closed
++				deadline = now.Add(patience)
 +			} else if now.After(deadline) {
 +				return false
 +			}
@@ -1348,10 +1454,10 @@ index 0000000..b2c887e
 +}
 diff --git a/transport/internet/splithttp/g2ray_resume.go b/transport/internet/splithttp/g2ray_resume.go
 new file mode 100644
-index 0000000..295ebf9
+index 0000000..4eb08ee
 --- /dev/null
 +++ b/transport/internet/splithttp/g2ray_resume.go
-@@ -0,0 +1,589 @@
+@@ -0,0 +1,590 @@
 +package splithttp
 +
 +import (
@@ -1545,6 +1651,7 @@ index 0000000..295ebf9
 +		carrier = nil
 +		if err == io.EOF {
 +			r.finish(io.EOF)
++			r.cancel() // nobody needs the next carrier or a confirmation now
 +		}
 +		if !rotate.Stop() {
 +			// The server names the exact byte where the new download took over.
@@ -1863,7 +1970,7 @@ index 0000000..295ebf9
 +
 +// canResendUpload is false when the server itself refused the packet.
 +func canResendUpload(err error) bool {
-+	if status, ok := err.(statusError); ok {
++	if status, ok := errors.Cause(err).(statusError); ok {
 +		switch int(status) {
 +		case http.StatusConflict, http.StatusGone, http.StatusRequestEntityTooLarge, http.StatusInternalServerError:
 +			return false

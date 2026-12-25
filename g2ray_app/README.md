@@ -270,7 +270,7 @@ bounded wake/reverification, and Native also has a coarse physical-byte stall
 hint; neither is a guarantee of stall-free idle resume. See the
 [verification record](DEVICE_VERIFICATION_2026-10-12.md).
 
-The bundled core carries six changes for browsing and app responsiveness:
+The bundled core carries eight changes for browsing and app responsiveness:
 
 - It connects its three shared edge connections in the background and replaces
   them before they run out, so page loads rarely wait for a new TLS handshake.
@@ -296,10 +296,14 @@ The bundled core carries six changes for browsing and app responsiveness:
   answers 429 above that. Such a request never reached the server, so the app
   repeats it after a short pause, with any server, instead of dropping the
   connection.
+- With seamless failover, the selected route carries new connections while it
+  works. A backup takes over when the selected route fails its check, or when two
+  checks in a row are much slower (over 1.5 times the fastest plus 200 ms). Before,
+  each connection went to whichever route had answered the last tiny check a few
+  milliseconds faster, so the selection hardly mattered.
 - In Native mode (which Auto tries first), blocked QUIC is refused at once, so
-  YouTube and similar apps switch to TCP without a timeout. This is off while
-  custom rules or domain bypass may route UDP 443 elsewhere, and HEV mode does
-  not have it.
+  YouTube and similar apps switch to TCP without a timeout. This is off only while
+  a custom rule asks for UDP 443 itself, and HEV mode does not have it.
 
 Both engines use a 1500-byte Android VPN MTU. The physical network and the
 Codespaces edge still determine the final latency and throughput, so compare
@@ -378,13 +382,16 @@ memory on the same network up to the shortest DNS/HTTP lifetime or five
 minutes, whichever comes first. No discovery runs on VPN startup.
 
 An automatic pass considers at most 12 generated configs and tests up to 30
-total, confirming up to three finalists. Both automatic and manual Optimize
+total, confirming up to five finalists. Both automatic and manual Optimize
 require a majority of repeated requests to pass before saving a new route.
 Manual Optimize measures all valid saved profiles without switching selection.
 Automatic passes run
-bounded 384 KiB download and 64 KiB upload samples on the current route and its
-strongest challenger when their saved samples are stale; manual Optimize tests
-up to three candidates. The last measured route rates are visible beside each
+bounded 384 KiB download and 64 KiB upload samples on the current route, the
+nearest edge and the strongest other challenger when their saved samples are
+stale; manual Optimize tests up to three candidates. The nearest edge is the one
+with the shortest plain TCP connect from the phone: with a distant Codespace a
+small request takes equally long over every edge, but downloads can fail over a
+far one. The last measured route rates are visible beside each
 config and contribute to selection together with median, tail latency, jitter,
 failures, and hysteresis. A full-batch failure does not change saved health.
 This improves route coverage and phone-side route choice; the bounded samples
@@ -399,8 +406,9 @@ eligible unmeasured endpoints can fill spare slots. Recent download failures
 exclude optional routes on that network, not an explicit user selection.
 
 With multiple primary endpoints, Xray probes them concurrently every 20
-seconds using a small HTTPS request and prefers lower latency for new
-connections. This does not measure sustained throughput or move a running
+seconds using a small HTTPS request. New connections stay on the selected route
+until it fails that check or is much slower twice in a row. A route that dies
+silently is therefore replaced after up to 25 seconds. This does not measure sustained throughput or move a running
 download between exits. Disable the switch for a single primary endpoint
 without observatory probes. Separate service recovery handles total failure.
 

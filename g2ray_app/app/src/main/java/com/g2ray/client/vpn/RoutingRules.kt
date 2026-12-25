@@ -37,6 +37,18 @@ data class RoutingRule(
         network?.let { put("network", it) }
         port?.let { put("port", it) }
     }
+
+    /** Whether the user asked for UDP 443 itself. Other rules see the same website over TCP. */
+    internal fun requestsQuic(): Boolean {
+        if (action == RoutingAction.Block) return false
+        val networks = network?.split(',')?.map { it.trim().lowercase() }.orEmpty()
+        if (networks.isNotEmpty() && "udp" !in networks) return false
+        if (networks.isEmpty() && port == null && "quic" !in protocols) return false
+        return port == null || port.split(',').any { part ->
+            val ends = part.trim().split('-').mapNotNull { it.trim().toIntOrNull() }
+            ends.isNotEmpty() && 443 in ends.first()..ends.last()
+        }
+    }
 }
 
 /** A subset of rule JSON, not an import of arbitrary Xray configuration. */

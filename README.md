@@ -50,6 +50,23 @@ behavior. Nothing has been pushed, pulled, deployed or installed during this
 review. Existing installations are unchanged until an explicitly approved
 rollout.
 
+## Exit Country And Entry Point
+
+Two places matter, and they are independent:
+
+- **The exit** is where the Codespace runs. Websites see this country. It is fixed
+  when the Codespace is created: `gh codespace create -R OWNER/REPO -l EastUs`
+  for the USA, or the region at <https://github.com/settings/codespaces>.
+  `bash ./g2ray.sh --exit-location --strict` fails unless two services see a US
+  address.
+- **The entry point** is the IP address inside a link. Every GitHub gateway reaches
+  every Codespace, so a nearby gateway works for a distant server and does not
+  change the exit. From Iran to a Codespace in the USA, 12 of 12 downloads
+  finished over European gateways and 2 of 8 over American ones (25 December
+  2026, one mobile line). The Android app compares them by itself. In other
+  clients, pick a link with a gateway near you, such as `20.103.221.187` (Western
+  Europe), `20.90.66.7` (UK) or `48.209.130.140` (Northern Europe).
+
 ## Hosting Boundary
 
 This is intended for genuine project development and testing, not a full-time

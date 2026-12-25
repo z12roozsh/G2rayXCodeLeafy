@@ -734,14 +734,25 @@ class XrayConfigBuilderTest {
     }
 
     @Test
-    fun buildVpnConfig_rejectsQuicAtTheTunOnlyWhenNoRuleCanRouteIt() {
+    fun buildVpnConfig_rejectsQuicAtTheTunUnlessARuleAsksForIt() {
         fun flag(policy: RoutingPolicy) = JSONObject(XrayConfigBuilder.buildVpnConfig(
             testXhttpProfile(), tunFd = 42, routingPolicy = policy
         )).getJSONObject("env").getString("xray.tun.reject.quic")
 
         assertEquals("1", flag(RoutingPolicy()))
-        assertEquals("0", flag(RoutingPolicy(bypassIranianDomains = true)))
-        assertEquals("0", flag(RoutingPolicy(bypassDomains = listOf("example.com"))))
+        assertEquals("1", flag(RoutingPolicy(bypassIranianDomains = true)))
+        assertEquals("1", flag(RoutingPolicy(bypassDomains = listOf("example.com"))))
+        fun rule(action: RoutingAction = RoutingAction.Direct, network: String? = null, port: String? = null,
+                 protocols: List<String> = emptyList()) = flag(RoutingPolicy(customRulesEnabled = true, customRules = listOf(
+            RoutingRule(action, domains = listOf("domain:example.com"), network = network, port = port, protocols = protocols))))
+        assertEquals("1", rule())
+        assertEquals("1", rule(network = "tcp", port = "443"))
+        assertEquals("1", rule(network = "udp", port = "80,1000-2000"))
+        assertEquals("1", rule(RoutingAction.Block, "udp", "443"))
+        assertEquals("0", rule(network = "udp"))
+        assertEquals("0", rule(network = "tcp,udp", port = "80,400-500"))
+        assertEquals("0", rule(RoutingAction.Proxy, port = "443"))
+        assertEquals("0", rule(protocols = listOf("quic")))
     }
 
     @Test

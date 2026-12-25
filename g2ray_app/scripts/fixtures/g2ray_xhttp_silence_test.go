@@ -275,3 +275,25 @@ func TestG2RayXHTTPSlowUploadIsNotADeadPath(t *testing.T) {
 		t.Fatalf("the app waited %v", took)
 	}
 }
+
+// Sockets that close take their confirmed bytes out of the sum. That is no sign
+// of life and must not extend the wait for an answer.
+func TestG2RayXHTTPClosedSocketsAreNoSignOfLife(t *testing.T) {
+	var left atomic.Uint64
+	left.Store(1 << 40)
+	previous := ackedBytes.Swap(ackCounter(func(net.Conn) uint64 { return left.Add(^uint64(0)) }))
+	t.Cleanup(func() { ackedBytes.Store(previous) })
+	w := &pathWatch{
+		conns: map[*trackedConn]struct{}{{}: {}},
+		probe: func(ctx context.Context) error { <-ctx.Done(); return ctx.Err() },
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	start := time.Now()
+	if w.awaitAnswer(ctx, 200*time.Millisecond) {
+		t.Fatal("nobody answered")
+	}
+	if took := time.Since(start); took > time.Second {
+		t.Fatalf("a dead path was given up only after %v", took)
+	}
+}

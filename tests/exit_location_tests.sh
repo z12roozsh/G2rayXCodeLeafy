@@ -78,3 +78,13 @@ fixture_second='{"ip":"203.0.113.1","country":"US"}'
 output=$(show_server_exit_location)
 [[ "$output" == *'ISP/host: Test ISP'* && "$output" != *$'\033'* ]]
 printf 'PASS: existing city/ISP details remain available without terminal control characters\n'
+
+show_server_exit_location --strict >/dev/null || { printf 'a US exit failed the strict check\n' >&2; exit 1; }
+fixture_first='{"ip":"203.0.113.1","country":"GB"}'
+fixture_second="$fixture_first"
+output=$(show_server_exit_location) || { printf 'the plain report must not fail\n' >&2; exit 1; }
+[[ "$output" == *'does not exit in the USA'* && "$output" == *'gh codespace create -R OWNER/REPO -l EastUs'* ]]
+if show_server_exit_location --strict >/dev/null; then printf 'a British exit passed the strict check\n' >&2; exit 1; fi
+fixture_second='broken'
+if show_server_exit_location --strict >/dev/null; then printf 'one answer passed the strict check\n' >&2; exit 1; fi
+printf 'PASS: the strict check accepts only a confirmed US exit and names a working repair\n'

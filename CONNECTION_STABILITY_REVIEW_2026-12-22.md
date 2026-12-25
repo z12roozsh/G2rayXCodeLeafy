@@ -1,6 +1,6 @@
 # Connection stability and speed review
 
-Reviewed baseline: `544a5cc`. Date: 22 to 24 December 2026.
+Reviewed baseline: `544a5cc`. Date: 22 to 25 December 2026.
 
 Goal: fast page loads, video without stalls, and long connections that do not
 drop. Every claim below says how it was checked. "Local" means real core
@@ -88,6 +88,23 @@ minutes, and apps had to reconnect.
    without the VPN. The server now sends an empty frame with every answer. The app
    waits for a keep-alive, so it also survives with a server without that frame. The
    simulated edge now holds answers back too; without the fix its new test fails.
+
+17. **The app ignored the selected route.** Found on 25 December with a Codespace in
+   the USA. The live pool sent each connection to the route that had answered the
+   last tiny check fastest, even by a few milliseconds. With a European entry point
+   selected, 47 of 48 new connections went over an American one, where downloads
+   fail on that line. The selected route now carries new connections while it works.
+   A backup takes over when it fails its check, or is much slower twice in a row.
+18. **Optimize could not see the better entry point.** A small request takes equally
+   long over every entry point, because the whole way stays the same. The app now
+   also measures the plain connect time to each gateway and always tests a download
+   over the nearest one. Backups whose download worked come first.
+19. **Smaller corrections.** Closing sockets no longer extend the wait for a dead
+   connection. A finished download stops its pending handover. Bypass rules for
+   domains no longer switch off the instant QUIC refusal, only a rule for UDP 443
+   does. In HEV mode an upload as slow as 1 KB/s counts as active. The server also
+   reports an image whose corrections were removed from the checkout, checks for a
+   US exit with `--exit-location --strict`, and knows a gateway in Northern Europe.
 
 ## Results
 
@@ -186,6 +203,27 @@ Gmail connections open without a single message:
 With both fixed, whole pages of Google, YouTube, Instagram and X loaded in 0.6 to
 0.9 s (middle of six requests each). YouTube played again without a stall.
 
+### A Codespace in the USA from the same mobile line, 25 December
+
+The exit was in the USA in every case. Only the entry point changed.
+
+| Entry point | Plain connect (middle) | Downloads of 1 to 1.5 MB finished in time |
+| --- | --- | --- |
+| Western Europe, UK, Northern Europe | 118 to 133 ms | 12 of 12, 0.8 to 1.6 MB/s |
+| US East, US East 2 | 200 to 205 ms, some lost packets | 2 of 8, 0.7 and 0.9 MB/s |
+
+Small requests took about 1 s over all of them. The likely reason is packet loss
+on the public way to the USA, which GitHub's own network avoids.
+
+| New connections with Western Europe selected | Selected | American backups |
+| --- | --- | --- |
+| Before | 1 of 48 | 47 of 48 |
+| After | 28 of 28 | 0 of 28 |
+
+With the selected route silently cut, the first backup took over after 25 s.
+Requests started in between waited up to 20 s and failed. New connections returned
+to the selected route after it worked again.
+
 ### Android, emulator with the real app
 
 The app ran on Android 16 against the new server, behind the simulated edge with
@@ -222,6 +260,21 @@ YouTube playback could not be tested on the emulator. YouTube shows "Sign in to 
 a bot" to signed-out visitors from this data-centre address. The emulator's video
 decoder also dropped frames, so it cannot judge smooth playback.
 
+## Claims from other reviews that were checked and not applied
+
+| Proposal | Result |
+| --- | --- |
+| Mark an upload as received only after storing it | Damaged or stuck in 170 of 200 runs; the current code in 0 of 200 |
+| Limit the upload queue by dropping packets | Answered 200 but threw away 1,904 of 6,001 packets |
+| Let the Worker check with a complete CORS request | The real gateway already answers the present check |
+| Release the claim lock differently | The lock is created complete and in one step; no gap exists |
+| Unlock while the core dials | Dialling returns at once; unlocking would add a race with stopping |
+| Detect QUIC packets by their header | UDP 443 is refused as a whole, at once; the check would drop some silently |
+| Resolve names to IPv6 on the server | The Codespace has no IPv6 |
+| Another FakeDNS range | The present one works; no gain was shown |
+| Wake over GitHub although a Worker is configured | The Worker is the chosen way; this is documented behaviour |
+| Newer Go, other MTU, segment and pool values | No defect and no measured gain |
+
 ## Limits
 
 - **Items 1 and 2 need both sides.** The Codespace must be rebuilt, because its core
@@ -237,7 +290,9 @@ decoder also dropped frames, so it cannot judge smooth playback.
 - An idle Codespace stops after its timeout, and traffic through the VPN does not
   count as activity. The measured start took 35 s. The app can only start it with a
   GitHub token or a Worker. Code cannot remove this.
-- Distance sets the delay. The UK Codespace is clearly faster from the measured
-  network, but it changes the exit country.
+- Distance sets the delay. With a server in the USA a new request takes about 1 s from
+  the measured network, and a nearer entry point does not change that. A Codespace in
+  Europe is faster, but it changes the exit country.
+- A selected route that dies silently is replaced after up to 25 seconds.
 - GitHub can suspend accounts that use Codespaces as a proxy. Nothing here changes
   or hides that use.
