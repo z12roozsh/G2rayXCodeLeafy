@@ -99,7 +99,12 @@ minutes, and apps had to reconnect.
    long over every entry point, because the whole way stays the same. The app now
    also measures the plain connect time to each gateway and always tests a download
    over the nearest one. Backups whose download worked come first.
-19. **Smaller corrections.** Closing sockets no longer extend the wait for a dead
+19. **Optimize never ran without a token.** The automatic pass waited for a Worker, a
+   GitHub token or a manual Ping within the last 15 minutes. A working VPN session
+   did not count, so an entry with only imported links stayed on its first route for
+   good. A session that ends with a verified route now counts, and the pass starts
+   after disconnecting while the app is open, at most every 30 minutes.
+20. **Smaller corrections.** Closing sockets no longer extend the wait for a dead
    connection. A finished download stops its pending handover. Bypass rules for
    domains no longer switch off the instant QUIC refusal, only a rule for UDP 443
    does. In HEV mode an upload as slow as 1 KB/s counts as active. The server also
@@ -219,6 +224,18 @@ on the public way to the USA, which GitHub's own network avoids.
 | --- | --- | --- |
 | Before | 1 of 48 | 47 of 48 |
 | After | 28 of 28 | 0 of 28 |
+
+The updated Codespace, 11 minutes over Western Europe: a chat with one message a
+second, an almost silent mail connection and a slow 20 MB download all survived, and
+the checksum was correct. A second comparison one hour after the first gave 12 of 12
+European downloads and 4 of 8 American ones.
+
+The app on Android 16 (emulator, over the same mobile line), starting on US East 2:
+
+| Pages over the app's route, five requests each | US East 2 | After the app optimized by itself: UK entry |
+| --- | --- | --- |
+| Google | 1 of 5 failed | 0 of 5 failed, first byte 0.98 s |
+| YouTube, Instagram, X, a tiny request | not finished within 80 s | 0 of 20 failed, first byte 1.92, 1.85, 0.86 and 0.69 s |
 
 With the selected route silently cut, the first backup took over after 25 s.
 Requests started in between waited up to 20 s and failed. New connections returned

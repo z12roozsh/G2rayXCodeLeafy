@@ -372,7 +372,9 @@ not throughput tests.
 
 **Auto-optimize routes** is enabled by default. It scans only while the VPN is
 stopped and the selected Codespace was last known ready. The usual cooldown is
-30 minutes; a newly confirmed wake can permit an earlier scan. It combines
+30 minutes; a newly confirmed wake can permit an earlier scan. It starts only when
+the Codespace is known to run: after a confirmed wake, a successful Ping, or a VPN
+session that ended with a verified route. It combines
 the server-exported IPs with bounded system, Cloudflare DoH,
 Google DoH, and a small curated set of Google EDNS Client Subnet views for the
 exact dial hostname (TLS name for numeric endpoints). Discovery is scoped to

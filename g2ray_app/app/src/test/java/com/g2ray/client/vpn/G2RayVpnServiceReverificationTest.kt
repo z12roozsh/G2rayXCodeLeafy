@@ -547,6 +547,22 @@ class G2RayVpnServiceReverificationTest {
     }
 
     @Test
+    fun onlyASessionThatEndsWithAVerifiedRouteProvesThatTheCodespaceRuns() = runTest {
+        for (verified in listOf(true, false)) withConnectedService(CountingProbe()) { service, _ ->
+            setField(service, "activeAccountId", "account")
+            VpnStateRepository.lastVerifiedSession = null
+            VpnStateRepository.state.value = VpnStateRepository.state.value.copy(tunnelVerified = verified)
+            val before = System.currentTimeMillis()
+            G2RayVpnService::class.java.getDeclaredMethod("stopTunnel")
+                .apply { isAccessible = true }.invoke(service)
+            val session = VpnStateRepository.lastVerifiedSession
+            VpnStateRepository.lastVerifiedSession = null
+            assertEquals(if (verified) "account" else null, session?.first)
+            if (verified) assertTrue(session!!.second in before..System.currentTimeMillis())
+        }
+    }
+
+    @Test
     fun currentNetworkLossStillMarksTheTunnelUnverified() = runTest {
         val probe = CountingProbe()
         withConnectedService(probe) { service, bridge ->

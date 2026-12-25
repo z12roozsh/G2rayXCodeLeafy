@@ -454,8 +454,10 @@ class G2RayViewModel internal constructor(
             availableWakeAt: Long?,
             profiles: List<StoredG2RayProfile>,
             now: Long,
-            networkKey: String? = null
+            networkKey: String? = null,
+            verifiedSessionEndedAt: Long? = null
         ): Boolean = availableWakeAt?.let { now - it in 0..OPTIMIZATION_WAKE_FRESHNESS_MS } == true ||
+            verifiedSessionEndedAt?.let { now - it in 0..ProfileHealth.DELAY_FRESHNESS_MS } == true ||
             profiles.any { ProfileHealth.isDelayFresh(it, now, networkKey) &&
                 it.lastDelayMs?.let { delay -> delay in 1..9_999 } == true && it.delayFailureCount == 0 }
 
@@ -1849,7 +1851,8 @@ class G2RayViewModel internal constructor(
                         availableWakeAt[accountId],
                         repository.profiles.value.filter { it.accountId == accountId },
                         now,
-                        networkKey
+                        networkKey,
+                        VpnStateRepository.lastVerifiedSession?.takeIf { it.first == accountId }?.second
                     ),
                 profileCount = accountProfileCount,
                 tunnelState = VpnStateRepository.state.value.tunnelState,

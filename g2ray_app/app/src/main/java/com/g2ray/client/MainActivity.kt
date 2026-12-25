@@ -25,7 +25,10 @@ import com.g2ray.client.ui.theme.G2RayTheme
 import com.g2ray.client.model.TunnelState
 import com.g2ray.client.model.VpnStateRepository
 import com.g2ray.client.vpn.G2RayVpnService
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.filter
 import kotlinx.coroutines.flow.filterNotNull
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 
 class MainActivity : ComponentActivity() {
@@ -66,6 +69,12 @@ class MainActivity : ComponentActivity() {
             repeatOnLifecycle(Lifecycle.State.STARTED) {
                 launch {
                     viewModel.configSync.refreshOnForeground(tileConnectRequest.intValue > 0, VpnStateRepository.state)
+                }
+                launch {
+                    // A finished VPN session proves that the Codespace runs.
+                    VpnStateRepository.state.map { it.tunnelState }.distinctUntilChanged()
+                        .filter { it == TunnelState.Disconnected }
+                        .collect { viewModel.autoOptimizeRoutesIfNeeded() }
                 }
                 viewModel.measurementNetworkKey.filterNotNull().collect {
                     viewModel.autoOptimizeRoutesIfNeeded()

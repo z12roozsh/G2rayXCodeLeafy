@@ -1656,6 +1656,9 @@ class G2RayVpnService : VpnService() {
     }
 
     private fun stopTunnel() {
+        activeAccountId?.takeIf { VpnStateRepository.state.value.tunnelVerified }?.let {
+            VpnStateRepository.lastVerifiedSession = it to System.currentTimeMillis()
+        }
         desiredConnected = false
         pendingStartAfterCleanup = false
         pendingStartIntent = null

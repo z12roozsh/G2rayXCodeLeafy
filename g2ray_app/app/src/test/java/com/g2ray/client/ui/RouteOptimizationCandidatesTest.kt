@@ -259,6 +259,18 @@ class RouteOptimizationCandidatesTest {
     }
 
     @Test
+    fun aVpnSessionThatJustEndedPermitsAutomaticOptimization() {
+        val now = 10_000_000L
+        fun evidence(endedAt: Long?) =
+            G2RayViewModel.hasOptimizationReadinessEvidence(null, emptyList(), now, "cell", endedAt)
+        assertTrue(evidence(now))
+        assertTrue(evidence(now - ProfileHealth.DELAY_FRESHNESS_MS))
+        assertFalse(evidence(now - ProfileHealth.DELAY_FRESHNESS_MS - 1))
+        assertFalse(evidence(now + 1))
+        assertFalse(evidence(null))
+    }
+
+    @Test
     fun freshSuccessfulPingPermitsAutomaticOptimizationButFailedOrStalePingDoesNot() {
         val now = 1_000_000L
         val stored = StoredG2RayProfile(

@@ -13,4 +13,8 @@ object VpnStateRepository {
             routeReady = false
         )
     )
+
+    /** Account of the last VPN session that ended with a verified route, and when it ended. */
+    @Volatile
+    var lastVerifiedSession: Pair<String, Long>? = null
 }
